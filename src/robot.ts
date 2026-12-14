@@ -1,0 +1,266 @@
+import { setTimeout as sleep } from "node:timers/promises";
+import {
+  createRobotTools, createRuaClient, newOperationId, jobOutcome,
+  robotStateSchema, cameraListingSchema, serverInstanceSchema, ruaRequest, RuaHttpError,
+  type ArmState, type JobRun, type ObservationFrameSchemaType, type PosePreviewBatchResponseSchemaType,
+  type RobotState, type RuaClient,
+} from "hebbian-rua";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { Config } from "./config.ts";
+import { openJournal } from "./journal.ts";
+import { valid } from "./tools.ts";
+
+type Data = Record<string, unknown>;
+type Observation = { id: string; arm: ArmState; expires: number; instance: string };
+type Frame = ObservationFrameSchemaType;
+const maxFeedbackAgeMs = 1500;
+const observationLifetimeMs = 30_000;
+const units = { position: "m", angle: "rad", opening: "fraction", pose_frame: "RUA world" };
+
+function reply(data: Data, images: string[] = [], isError = false): CallToolResult {
+  return {
+    structuredContent: data,
+    content: [
+      { type: "text", text: JSON.stringify(data) },
+      ...images.map(data => ({ type: "image" as const, data, mimeType: "image/jpeg" })),
+    ],
+    isError,
+  };
+}
+function failure(error: string, details: Data = {}) {
+  return reply({ error, ...details }, [], true);
+}
+
+function readiness(arm?: ArmState) {
+  const blockers: string[] = [];
+  if (!arm) return ["arm_missing"];
+  if (arm.mode !== "holding") blockers.push("arm_" + arm.mode);
+  if (arm.fault || arm.active_trip || arm.recovery_issue || arm.interlocks.length || arm.active_command) {
+    blockers.push("arm_blocked");
+  }
+  if (!arm.measured_joints.length || !fresh(arm.sampled_unix_nano)) blockers.push("feedback_unavailable_or_stale");
+  return blockers;
+}
+
+function fresh(timestamp: string | null | undefined) {
+  if (!timestamp || !/^\d+$/.test(timestamp)) return false;
+  const age = Date.now() - Number(BigInt(timestamp) / 1_000_000n);
+  return age >= 0 && age <= maxFeedbackAgeMs;
+}
+
+// MuJoCo renders on request. Its retrieval window bounds the render time,
+// while on physical hardware only the actual capture time is evidence.
+function frameEvidence(image: Frame, simulator: boolean) {
+  if (image.captured_at_unix_ns != null) return fresh(image.captured_at_unix_ns) ? "capture" : null;
+  const [start, end] = image.retrieved_between_unix_seconds;
+  const now = Date.now();
+  return simulator && Number.isFinite(start) && Number.isFinite(end) &&
+    start <= end && end * 1000 <= now && now - start * 1000 <= maxFeedbackAgeMs ? "simulator_retrieval" : null;
+}
+
+function finishState(run: JobRun) {
+  const kind = jobOutcome(run).kind;
+  const uncertain = kind === "uncertain" || run.steps.flat().some(r => r.record.phase.kind === "outcome_unknown");
+  return { outcome: uncertain ? "uncertain" : kind,
+    resolved: !uncertain && ["completed", "canceled", "stopped"].includes(run.phase.state) };
+}
+
+export function robot(config: Config) {
+  const { origin, arm, controller, cameras } = config;
+  const client = createRuaClient(origin);
+  const journal = openJournal(config);
+  let observation: Observation | undefined;
+  let generation = 0;
+  function invalidate() {
+    generation++;
+    observation = undefined;
+  }
+  const instance = async () => serverInstanceSchema.parse(await ruaRequest(origin + "/instance")).id;
+  const cameraList = async () => cameraListingSchema.array().parse(await ruaRequest(origin + "/cameras"));
+  const state = async () => robotStateSchema.parse(await ruaRequest(origin + "/state"));
+  const selected = (s: RobotState) => s.arms.find(a => a.arm === arm);
+
+  async function identity() {
+    const [id, arms] = await Promise.all([instance(), client.listArms()]);
+    const owned = arms.some(a => a.controller_id === controller && a.id === arm);
+    return { id, verified: owned && config.configured && config.instance === id };
+  }
+
+  async function controlTarget() {
+    if (!config.profile || !config.instance || !config.configured) return false;
+    const [target, current] = await Promise.all([identity(), state()]);
+    return target.verified && current.robot === config.profile && !!selected(current);
+  }
+
+  async function status() {
+    const [target, current, available] = await Promise.all([
+      identity(), state(), cameras.length ? cameraList() : [],
+    ]);
+    const live = selected(current);
+    const blockers = readiness(live);
+    if (!target.verified || !config.profile || current.robot !== config.profile) blockers.push("target_unverified");
+    if (cameras.some(name => !available.some(c => c.name === name && c.available))) blockers.push("camera_unavailable");
+    const pending = journal.pending();
+    if (pending) blockers.push("inspect_pending_run");
+    return {
+      instance_id: target.id, profile: current.robot, controller, arm, mode: live?.mode,
+      configured_deployment: config.deployment, ready: !blockers.length, blockers,
+      revision: live?.revision, sampled_unix_nano: live?.sampled_unix_nano,
+      last_command_id: live?.last_command?.command_id, pending_run_id: pending ?? null,
+    };
+  }
+
+  async function observe(args: Data, signal: AbortSignal) {
+    await sleep(Number(args.wait_seconds ?? 0) * 1000, undefined, { signal });
+    const images: string[] = [];
+    function frame({ jpeg_base64, ...metadata }: Frame) {
+      return { ...metadata, image_index: images.push(jpeg_base64) - 1 };
+    }
+    if (args.source === "last_job_run") {
+      const run_id = journal.latest();
+      if (!run_id) return failure("no_previous_job");
+      const history = await client.getJobCameraHistory?.(run_id, signal);
+      if (!history) return failure("history_unavailable", { run_id });
+      const frames = history.images.map(item => ({ ...item, frame: frame(item.frame) }));
+      return reply({ source: "last_job_run", run_id, ...history, images: frames }, images);
+    }
+    invalidate();
+    const start = generation;
+    const target = await identity();
+    const captured = await client.captureObservation({
+      arms: [arm], required_cameras: [...cameras], optional_cameras: [],
+    }, signal);
+    if (captured.status !== "observation_captured") return failure(captured.status, { detail: captured });
+    const live = selected(captured.state);
+    const blockers = readiness(live);
+    if (!target.verified || !config.profile || config.profile !== captured.state.robot) blockers.push("target_unverified");
+    const simulator = target.verified && config.deployment === "simulator" && !!config.profile && config.profile === captured.state.robot;
+    const records = Object.entries(captured.cameras).map(([name, image]) => ({
+      name, ...frame(image), freshness_source: frameEvidence(image, simulator),
+    }));
+    if (cameras.some(c => !captured.cameras[c]?.jpeg_base64 ||
+        !records.some(record => record.name === c && record.freshness_source))) blockers.push("camera_unavailable_or_stale");
+    if (start !== generation || journal.pending()) blockers.push("observation_superseded_or_job_pending");
+    const current = live && !blockers.length
+      ? { id: newOperationId(), arm: live, expires: performance.now() + observationLifetimeMs, instance: target.id }
+      : undefined;
+    if (current) observation = current;
+    return reply({ source: "current", state: captured.state, units, cameras: records, blockers,
+      observation_id: current?.id ?? null }, images);
+  }
+
+  async function preview(args: Data, request: string, signal: AbortSignal) {
+    let batch: PosePreviewBatchResponseSchemaType | undefined;
+    // The SDK maps model units into SI. Retain the original reply including
+    // candidate IDs, which its concise model formatter would otherwise omit.
+    const connection: RuaClient = { ...client, async previewPoses(...input) {
+      batch = await client.previewPoses(...input);
+      return batch;
+    } };
+    const view = createRobotTools({ arm, connection, signal });
+    try {
+      const [result] = await view.execute([{ name: "preview_pose", id: request, arguments: args }]);
+      return result.isError || !batch ? failure("preview_failed")
+        : reply({ ...batch, requested: args, units });
+    } finally { view.close(); }
+  }
+
+  async function submit(args: Data, request: string, signal: AbortSignal) {
+    const saved = observation;
+    if (!saved || saved.id !== args.observation_id) return failure("fresh_observation_required", { pending_run_id: journal.pending() });
+    const now = await status();
+    if (!now.ready) return failure("motion_blocked", now);
+    if (saved !== observation || saved.expires < performance.now() || saved.instance !== now.instance_id ||
+        saved.arm.revision !== now.revision || saved.arm.last_command?.command_id !== now.last_command_id) {
+      return failure("stale_observation");
+    }
+    invalidate();
+    const checkedGeneration = generation;
+    const { observation_id: _, ...input } = args;
+    const submission = Promise.withResolvers<CallToolResult>();
+    const wait = new AbortController();
+    let reserved: string | undefined;
+
+    // Keep the SDK's argument conversion, camera requirements and revision
+    // checks. Hand the run ID to MCP at admission instead of occupying a call
+    // until every step finishes. Aborting only the SDK wait leaves RUA in charge.
+    const connection: RuaClient = { ...client, async startJobExecution(job, purpose, capture, options) {
+      const id = options?.operationId;
+      if (!id || signal.aborted || checkedGeneration !== generation || !fresh(now.sampled_unix_nano) ||
+          !journal.reserve(id, request, now.instance_id)) throw new Error("Submission preempted");
+      reserved = id;
+      const handle = await client.startJobExecution(job, purpose, capture, options).catch(error => {
+        if (error instanceof RuaHttpError) {
+          // RUA's 409 can denote a previously submitted operation. Keep it
+          // pending until a durable rejection or terminal record is inspected.
+          const refused = [400, 422].includes(error.status);
+          if (refused) journal.finish(id);
+          submission.resolve(failure(refused ? "submission_refused" : "submission_unknown", {
+            operation_id: id, run_id: id, http_status: error.status,
+            next: refused ? "inspect_trace(run_id), then check the job and observe again" : "inspect_run_or_trace",
+          }));
+        }
+        throw error;
+      });
+      if (handle.id !== id) throw new Error("Run ID mismatch");
+      submission.resolve(reply({ status: "accepted", operation_id: id, run_id: id }));
+      return handle;
+    } };
+    const view = createRobotTools({ connection, arm, cameras, signal: AbortSignal.any([signal, wait.signal]) });
+    try {
+      const execution = view.execute([{ id: request, name: "run_job", arguments: input }],
+        { [arm]: saved.arm.revision });
+      return await Promise.race([submission.promise, execution.then(() => reserved
+        ? failure("submission_unknown", { operation_id: reserved, run_id: reserved })
+        : failure("job_not_submitted", { pending_run_id: journal.pending() }))]);
+    } finally {
+      wait.abort();
+      view.close();
+    }
+  }
+
+  async function call(name: string, args: Data, request: string, signal: AbortSignal) {
+    if (!valid(name, args)) return failure("invalid_tool_or_arguments");
+    try {
+      if (name === "robot_status") return reply(await status());
+      if (name === "list_cameras") return reply({ cameras: await cameraList() });
+      if (name === "observe_robot") return await observe(args, signal);
+      if (name === "preview_pose") return await preview(args, request, signal);
+      if (name === "run_job") return await submit(args, request, signal);
+      if (name === "stop") {
+        invalidate();
+        if (!(await controlTarget())) return failure("target_unverified");
+        const answer = await client.arm(arm, { waitForOutcome: false }).stop();
+        return reply({ status: answer.status === "accepted" ? "requested" : "refused", answer }, [], answer.status === "refused");
+      }
+      const run_id = String(args.run_id);
+      if (!journal.owns(run_id)) return failure("unknown_run");
+      if (name === "cancel_run") {
+        invalidate();
+        if (!(await controlTarget())) return failure("target_unverified");
+        if (journal.pending() !== run_id) return failure("run_not_pending");
+        await client.cancelJobRun(run_id);
+        return reply({ status: "requested", run_id });
+      }
+      if (name === "inspect_trace") {
+        const trace = await client.inspectExecutionTrace(run_id);
+        if (trace.run_id !== run_id) return failure("trace_mismatch");
+        if (trace.rejection && !trace.run) {
+          journal.finish(run_id);
+          return reply({ run_id, trace, units, outcome: "refused" });
+        }
+        return reply({ run_id, trace, units });
+      }
+      if (name !== "inspect_run") return failure("unknown_tool");
+      const run = await client.inspectRun(run_id);
+      if (run.id !== run_id || run.arms.length !== 1 || run.arms[0] !== arm) return failure("run_mismatch");
+      const result = finishState(run);
+      if (result.resolved) journal.finish(run_id);
+      return reply({ run_id, run, units, ...result });
+    } catch {
+      // Avoid leaking server error bodies, raw request payloads or camera data.
+      return failure("rua_request_failed", { tool: name, pending_run_id: journal.pending() ?? null });
+    }
+  }
+  return { call, close() { client.close(); journal.close(); } };
+}
