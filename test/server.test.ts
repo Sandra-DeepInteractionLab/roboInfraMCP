@@ -4,6 +4,7 @@ import { configuration, restrictTransport } from "../src/config.ts";
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, readdirSync, renameSync } from "node:fs";
 import { join } from "node:path";
+import metadata from "../package.json" with { type: "json" };
 import { fixture } from "./fixture.ts";
 
 const job = (observation_id: unknown) => ({
@@ -21,6 +22,7 @@ test("local deployment configuration rejects alternate origins, credentials and 
 test("stdio tools, observations, preview and SDK job admission, cancellation and trace", async t => {
   const f = await fixture(t);
   const { call, client } = await f.connect();
+  assert.deepEqual(client.getServerVersion(), { name: "robo-infra-mcp", version: metadata.version });
   const catalog = (await client.listTools()).tools;
   assert.deepEqual(catalog.map(tool => tool.name).sort(), ["cancel_run", "inspect_run", "inspect_trace", "list_cameras",
     "observe_robot", "preview_pose", "robot_status", "run_job", "stop"]);
@@ -171,13 +173,28 @@ test("only verified simulator captures may use a fresh ordered retrieval interva
   assert.equal((await (await g.connect()).call("observe_robot")).data.observation_id, null);
 });
 
-test("missing or mismatched profile prevents stop and cancellation", async t => {
+test("wrong profile blocks status, simulator freshness fallback, admission and controls", async t => {
   const f = await fixture(t);
   const { call } = await f.connect();
+  f.config.nullCapture = true;
+  const original = f.config.profile;
+  const id = (await call("observe_robot")).data.observation_id;
+  assert(id);
+  f.config.profile = "wrong";
+  const status = (await call("robot_status")).data;
+  assert.equal(status.ready, false);
+  assert.deepEqual(status.blockers, ["target_unverified"]);
+  assert.equal((await call("run_job", job(id), true)).data.error, "motion_blocked");
+  assert.equal(f.jobs.length, 0);
+  const observed = (await call("observe_robot")).data;
+  assert.equal(observed.observation_id, null);
+  assert.deepEqual(observed.blockers, ["target_unverified", "camera_unavailable_or_stale"]);
+  assert.match(JSON.stringify(observed.cameras), /"freshness_source":null/);
+  f.config.profile = original;
   const { run_id } = (await call("run_job", job((await call("observe_robot")).data.observation_id))).data;
   f.config.profile = "wrong";
-  await call("stop", {}, true);
-  await call("cancel_run", { run_id }, true);
+  assert.equal((await call("stop", {}, true)).data.error, "target_unverified");
+  assert.equal((await call("cancel_run", { run_id }, true)).data.error, "target_unverified");
   assert(!f.requests.includes("/commands"));
   assert(!f.requests.includes("/job-runs/" + run_id + "/cancel"));
 });
@@ -226,7 +243,8 @@ test("two MCP processes sharing a journal can only submit one pending run", asyn
   assert.equal(f.jobs.length, 1);
 });
 
-test("authority stop needs a measured, fully finished move and matching fresh idle feedback", async t => {
+for (const inspect of ["inspect_run", "inspect_trace"]) test(inspect + " requires measured authority stop evidence", async t => {
+  const field = inspect === "inspect_run" ? "run" : "trace";
   const f = await fixture(t);
   const { call } = await f.connect();
   const { run_id } = (await call("run_job", job((await call("observe_robot")).data.observation_id))).data;
@@ -244,7 +262,9 @@ test("authority stop needs a measured, fully finished move and matching fresh id
   run.phase = { state: "stopped", failure: { stage: "authority", step: 0, detail: "authority changed" } };
   run.steps = [[{ arm: "arm", record: move }]];
   async function unresolved() {
-    const inspected = (await call("inspect_run", { run_id })).data;
+    const { data: inspected, content } = await call(inspect, { run_id });
+    assert.deepEqual(Object.keys(inspected), ["run_id", field, "units", "outcome", "resolved"]);
+    assert.deepEqual(content, [{ type: "text", text: JSON.stringify(inspected) }]);
     assert.equal(inspected.outcome, "uncertain");
     assert.equal(inspected.resolved, false);
     assert.equal((await call("robot_status")).data.pending_run_id, run_id);
@@ -273,10 +293,13 @@ test("authority stop needs a measured, fully finished move and matching fresh id
   f.config.controller = "main";
   const original = f.config.instance;
   f.config.instance = crypto.randomUUID();
+  f.config.traceInstance = original; // Durable evidence belongs to the previous controller.
   const replacement = await f.connect({ RUA_INSTANCE_ID: f.config.instance });
-  assert.equal((await replacement.call("inspect_run", { run_id })).data.resolved, false);
+  assert.equal((await replacement.call(inspect, { run_id })).data.resolved, false);
   f.config.instance = original;
-  const inspected = (await call("inspect_run", { run_id })).data;
+  const { data: inspected, content } = await call(inspect, { run_id });
+  assert.deepEqual(Object.keys(inspected), ["run_id", field, "units", "sdk_outcome", "outcome", "resolved", "reconciliation"]);
+  assert.deepEqual(content, [{ type: "text", text: JSON.stringify(inspected) }]);
   assert.equal(inspected.outcome, "stopped");
   assert.equal(inspected.sdk_outcome, "uncertain");
   assert.equal(inspected.resolved, true);
@@ -396,7 +419,7 @@ test("the dispatch gate rejects unrelated origins, Request objects and unknown j
   assert.equal(sent, 1);
 });
 
-test("feedback expiring while SQLite waits for the dispatch lock blocks the POST", async t => {
+test("a contended dispatch claim blocks the POST and clears the unsent reservation", async t => {
   const f = await fixture(t);
   const { call } = await f.connect();
   const id = (await call("observe_robot")).data.observation_id;

@@ -84,13 +84,14 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
   async function identity() {
     const [id, arms] = await Promise.all([instance(), client.listArms()]);
     const owned = arms.some(a => a.controller_id === controller && a.id === arm);
-    return { id, verified: owned && config.configured && config.instance === id };
+    const verified = owned && config.configured && config.instance === id;
+    return { id, matches: (current: RobotState) => verified && !!config.profile && current.robot === config.profile };
   }
 
   async function controlTarget() {
     if (!config.profile || !config.instance || !config.configured) return;
     const [target, current] = await Promise.all([identity(), state()]);
-    if (target.verified && current.robot === config.profile && selected(current)) return current;
+    if (target.matches(current) && selected(current)) return current;
   }
 
   // An authority change alone is inconclusive. Reconcile only a measured
@@ -119,13 +120,22 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
     return { command_id, finished_unix_nano: finished, sampled_unix_nano: live.sampled_unix_nano, mode: live.mode };
   }
 
+  async function resolveInspection(run: JobRun, originalInstance: string) {
+    const result = finishState(run);
+    if (result.outcome !== "uncertain") return result;
+    const reconciliation = await confirmedStop(run, originalInstance);
+    return reconciliation
+      ? { sdk_outcome: result.outcome, outcome: "stopped", resolved: true, reconciliation }
+      : result;
+  }
+
   async function status() {
     const [target, current, available] = await Promise.all([
       identity(), state(), cameras.length ? cameraList() : [],
     ]);
     const live = selected(current);
     const blockers = readiness(current, live);
-    if (!target.verified || !config.profile || current.robot !== config.profile) blockers.push("target_unverified");
+    if (!target.matches(current)) blockers.push("target_unverified");
     if (cameras.some(name => !available.some(c => c.name === name && c.available))) blockers.push("camera_unavailable");
     const pending = journal.pending();
     if (pending) blockers.push("inspect_pending_run");
@@ -167,8 +177,9 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
     }
     const live = selected(captured.state);
     const blockers = readiness(captured.state, live);
-    if (!target.verified || !config.profile || config.profile !== captured.state.robot) blockers.push("target_unverified");
-    const simulator = target.verified && config.deployment === "simulator" && !!config.profile && config.profile === captured.state.robot;
+    const verified = target.matches(captured.state);
+    if (!verified) blockers.push("target_unverified");
+    const simulator = verified && config.deployment === "simulator";
     const records = Object.entries(captured.cameras).map(([name, image]) => ({
       name, ...frame(image), freshness_source: frameEvidence(image, simulator),
     }));
@@ -309,14 +320,7 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
       if (run.id !== run_id || run.arms.length !== 1 || run.arms[0] !== arm ||
           run.steps.some(step => step.some(entry => entry.arm !== arm))) return failure("run_mismatch");
       const evidence = trace ? { run_id, trace, units } : { run_id, run, units };
-      const result = finishState(run);
-      if (result.outcome === "uncertain") {
-        const reconciliation = await confirmedStop(run, originalInstance);
-        if (reconciliation) {
-          journal.finish(run_id);
-          return reply({ ...evidence, sdk_outcome: result.outcome, outcome: "stopped", resolved: true, reconciliation });
-        }
-      }
+      const result = await resolveInspection(run, originalInstance);
       if (result.resolved) journal.finish(run_id);
       return reply({ ...evidence, ...result });
     } catch (error) {
