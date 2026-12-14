@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { configuration, restrictTransport } from "../src/config.ts";
 import { DatabaseSync } from "node:sqlite";
+import { mkdirSync, readdirSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { fixture } from "./fixture.ts";
 
@@ -418,4 +419,88 @@ test("feedback expiring while SQLite waits for the dispatch lock blocks the POST
   f.config.live = true;
   assert.equal((await call("robot_status")).data.pending_run_id, null);
   assert((await call("observe_robot")).data.observation_id);
+});
+
+test("peer stop invalidates observations even before a preflight reserves its run", async t => {
+  const f = await fixture(t);
+  const first = await f.connect();
+  const peer = await f.connect();
+  const id = (await first.call("observe_robot")).data.observation_id;
+  f.config.instancesUntilPause = 1;
+  const start = first.call("run_job", job(id), true);
+  await Promise.race([f.paused, start.then(() => assert.fail("expected preflight"))]);
+  assert.equal((await peer.call("robot_status")).data.pending_run_id, null);
+  assert.equal((await peer.call("stop")).data.status, "requested");
+  f.resume();
+  assert.equal((await start).data.error, "stale_observation");
+  assert(!f.requests.includes("/job-runs"));
+  assert((await first.call("observe_robot")).data.observation_id);
+});
+
+for (const action of ["stop", "cancel_run"]) {
+  test(action + " reaches RUA during a journal writer lock", async t => {
+    const f = await fixture(t);
+    const { call } = await f.connect();
+    const id = (await call("observe_robot")).data.observation_id;
+    const { run_id } = (await call("run_job", job(id))).data;
+    const db = new DatabaseSync(join(f.env.RUA_STATE_DIR, "runs.sqlite"));
+    try {
+      db.exec("BEGIN IMMEDIATE");
+      const command = call(action, action === "stop" ? {} : { run_id });
+      const timeout = AbortSignal.timeout(1400);
+      assert.equal((await command).data.status, "requested");
+      assert(!timeout.aborted);
+      assert(f.requests.includes(action === "stop" ? "/commands" : "/job-runs/" + run_id + "/cancel"));
+    } finally { db.close(); }
+    assert.equal((await call("robot_status")).data.pending_run_id, run_id);
+  });
+}
+
+test("an unsent reservation recovers after a prolonged journal writer lock", async t => {
+  const f = await fixture(t);
+  const { call } = await f.connect();
+  const id = (await call("observe_robot")).data.observation_id;
+  f.config.instancesUntilPause = 2;
+  const start = call("run_job", job(id), true);
+  await Promise.race([f.paused, start.then(() => assert.fail("expected SDK read"))]);
+  const db = new DatabaseSync(join(f.env.RUA_STATE_DIR, "runs.sqlite"));
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    f.resume();
+    await new Promise(resolve => setTimeout(resolve, 150));
+    assert.equal((await call("stop")).data.status, "requested");
+    await new Promise(resolve => setTimeout(resolve, 2300));
+  } finally { db.close(); }
+  assert.equal((await start).data.error, "job_not_submitted");
+  assert(!f.requests.includes("/job-runs"));
+  assert.equal((await call("robot_status")).data.pending_run_id, null);
+  assert((await call("observe_robot")).data.observation_id);
+});
+
+test("peer stop during observation prevents a motion grant", async t => {
+  const f = await fixture(t);
+  const first = await f.connect();
+  const peer = await f.connect();
+  f.config.instancesUntilPause = 1;
+  const pending = first.call("observe_robot");
+  await Promise.race([f.paused, pending.then(() => assert.fail("expected in-flight observation"))]);
+  assert.equal((await peer.call("stop")).data.status, "requested");
+  f.resume();
+  assert.equal((await pending).data.observation_id, null);
+  assert((await first.call("observe_robot")).data.observation_id);
+});
+
+test("stop reports degraded peer protection and still reaches RUA on marker failure", async t => {
+  const f = await fixture(t);
+  const { call } = await f.connect();
+  await call("stop");
+  const root = f.env.RUA_STATE_DIR;
+  const marker = readdirSync(root).find(name => name.endsWith(".token"));
+  assert(marker);
+  renameSync(join(root, marker), join(root, "backup"));
+  mkdirSync(join(root, marker));
+  const { data } = await call("stop");
+  assert.equal(data.status, "requested");
+  assert.equal(data.warning, "peer_invalidation_failed");
+  assert.equal(f.requests.filter(path => path === "/commands").length, 2);
 });

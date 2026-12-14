@@ -12,7 +12,7 @@ import { openJournal } from "./journal.ts";
 import { valid } from "./tools.ts";
 
 type Data = Record<string, unknown>;
-type Observation = { id: string; arm: ArmState; expires: number; instance: string };
+type Observation = { id: string; arm: ArmState; expires: number; instance: string; token: string };
 type Frame = ObservationFrameSchemaType;
 const maxFeedbackAgeMs = 1500;
 const observationLifetimeMs = 30_000;
@@ -138,6 +138,7 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
   }
 
   async function observe(args: Data, signal: AbortSignal) {
+    const token = args.source === "last_job_run" ? "" : journal.generation();
     await sleep(Number(args.wait_seconds ?? 0) * 1000, undefined, { signal });
     const images: string[] = [];
     function frame({ jpeg_base64, ...metadata }: Frame) {
@@ -173,9 +174,11 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
     }));
     if (cameras.some(c => !captured.cameras[c]?.jpeg_base64 ||
         !records.some(record => record.name === c && record.freshness_source))) blockers.push("camera_unavailable_or_stale");
-    if (start !== generation || journal.pending()) blockers.push("observation_superseded_or_job_pending");
+    if (start !== generation || token !== journal.generation() || journal.pending()) {
+      blockers.push("observation_superseded_or_job_pending");
+    }
     const current = live && !blockers.length
-      ? { id: newOperationId(), arm: live, expires: performance.now() + observationLifetimeMs, instance: target.id }
+      ? { token, id: newOperationId(), arm: live, expires: performance.now() + observationLifetimeMs, instance: target.id }
       : undefined;
     if (current) observation = current;
     return reply({ source: "current", state: captured.state, units, cameras: records, blockers,
@@ -203,8 +206,8 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
     if (!saved || saved.id !== args.observation_id) return failure("fresh_observation_required", { pending_run_id: journal.pending() });
     const now = await status();
     if (!now.ready) return failure("motion_blocked", now);
-    if (saved !== observation || saved.expires < performance.now() || saved.instance !== now.instance_id ||
-        saved.arm.revision !== now.revision || saved.arm.last_command?.command_id !== now.last_command_id) {
+    if (saved !== observation || saved.token !== journal.generation() || saved.expires < performance.now() ||
+        saved.instance !== now.instance_id || saved.arm.revision !== now.revision || saved.arm.last_command?.command_id !== now.last_command_id) {
       return failure("stale_observation");
     }
     invalidate();
@@ -220,10 +223,12 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
     const connection: RuaClient = { ...client, async startJobExecution(job, purpose, capture, options) {
       const id = options?.operationId;
       const stillValid = () => !signal.aborted && checkedGeneration === generation &&
-        saved.expires > performance.now() && fresh(now.sampled_unix_nano);
-      if (!id || !stillValid() || !journal.reserve(id, request, now.instance_id)) throw new Error("Submission preempted");
+        saved.token === journal.generation() && saved.expires > performance.now() && fresh(now.sampled_unix_nano);
+      if (!id || !stillValid()) throw new Error("Submission preempted");
+      const reservation = journal.reserve(id, request, now.instance_id);
+      if (!reservation) throw new Error("Submission preempted");
       const revoke = permitJob(id, () => {
-        if (!stillValid() || !journal.dispatch(id, stillValid)) return false;
+        if (!stillValid() || !reservation.claim() || !stillValid()) return false;
         dispatched = id;
         return true;
       });
@@ -239,11 +244,11 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
           }));
         }
         throw error;
-      }).finally(() => {
+      }).finally(async () => {
         revoke();
         // A failed SDK instance read never reached the POST. Once transport
         // claimed dispatch, only positive RUA evidence can clear the journal.
-        if (!dispatched) journal.withdraw(id);
+        if (!dispatched) await reservation.withdrawUnsent();
       });
       if (handle.id !== id) throw new Error("Run ID mismatch");
       submission.resolve(reply({ status: "accepted", operation_id: id, run_id: id }));
@@ -273,10 +278,10 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
       if (name === "stop") {
         invalidate();
         if (!(await controlTarget())) return failure("target_unverified");
-        const pending = journal.pending();
-        if (pending) journal.withdraw(pending);
+        const interrupted = journal.interrupt();
         const answer = await client.arm(arm, { waitForOutcome: false }).stop();
-        return reply({ status: answer.status === "accepted" ? "requested" : "refused", answer }, [], answer.status === "refused");
+        return reply({ status: answer.status === "accepted" ? "requested" : "refused", answer,
+          ...(!interrupted && { warning: "peer_invalidation_failed" }) }, [], answer.status === "refused");
       }
       const run_id = String(args.run_id);
       const originalInstance = journal.instance(run_id);
@@ -285,9 +290,11 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
         invalidate();
         if (!(await controlTarget())) return failure("target_unverified");
         if (journal.pending() !== run_id) return failure("run_not_pending");
-        if (journal.withdraw(run_id)) return reply({ status: "not_submitted", run_id });
+        const interrupted = journal.interrupt();
+        const warning = interrupted ? {} : { warning: "peer_invalidation_failed" };
+        if (await journal.cancelUnsent(run_id)) return reply({ status: "not_submitted", run_id, ...warning });
         await client.cancelJobRun(run_id);
-        return reply({ status: "requested", run_id });
+        return reply({ status: "requested", run_id, ...warning });
       }
       if (name !== "inspect_run" && name !== "inspect_trace") return failure("unknown_tool");
       const trace = name === "inspect_trace" ? await client.inspectExecutionTrace(run_id) : undefined;
