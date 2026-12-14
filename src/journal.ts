@@ -20,14 +20,14 @@ export function openJournal(config: Config) {
   const find = db.prepare("SELECT run_id FROM runs WHERE target=? AND pending=1");
   const latest = db.prepare("SELECT run_id FROM runs WHERE target=? ORDER BY rowid DESC LIMIT 1");
   const insert = db.prepare("INSERT OR IGNORE INTO runs VALUES (?,?,?,?,1)");
-  const owns = db.prepare("SELECT 1 FROM runs WHERE target=? AND run_id=?");
+  const owner = db.prepare("SELECT instance FROM runs WHERE target=? AND run_id=?");
   const finish = db.prepare("UPDATE runs SET pending=0 WHERE target=? AND run_id=?");
   return {
     pending: () => find.get(key)?.run_id as string | undefined,
     latest: () => latest.get(key)?.run_id as string | undefined,
     reserve: (id: string, request: string, instance: string) =>
       insert.run(key, id, request, instance).changes === 1,
-    owns: (id: string) => !!owns.get(key, id),
+    instance: (id: string) => owner.get(key, id)?.instance as string | undefined,
     finish: (id: string) => finish.run(key, id),
     close: () => db.close(),
   };

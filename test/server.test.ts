@@ -222,3 +222,63 @@ test("two MCP processes sharing a journal can only submit one pending run", asyn
   assert.equal(results.filter(r => r.isError).length, 1);
   assert.equal(f.jobs.length, 1);
 });
+
+test("authority stop needs a measured, fully finished move and matching fresh idle feedback", async t => {
+  const f = await fixture(t);
+  const { call } = await f.connect();
+  const { run_id } = (await call("run_job", job((await call("observe_robot")).data.observation_id))).data;
+  const run = f.run();
+  const arm = f.config.arm;
+  const finished = String(BigInt(Date.now() - 100) * 1_000_000n);
+  const move = {
+    accepted_unix_nano: "1", checkpoints: [], command_id: "issued", label: "move", trace_context: null,
+    command: { kind: "move", destination_joints: [0], destination_position: null, destination_quaternion: null,
+      joint_speed: 1, path_limited: null, pose_limited: null, group_id: null },
+    phase: { kind: "finished", completion: { outcome: "stopped", finished_unix_nano: finished, detail: null, gripper: null },
+      achieved: { sampled_at: Date.now()/1000, joints: [0], orientation: null, position: null, quaternion: null,
+        joint_error_radians: null, joint_errors_radians: null, position_error_meters: null, orientation_error_radians: null } },
+  } satisfies NonNullable<typeof arm.last_command>;
+  run.phase = { state: "stopped", failure: { stage: "authority", step: 0, detail: "authority changed" } };
+  run.steps = [[{ arm: "arm", record: move }]];
+  async function unresolved() {
+    const inspected = (await call("inspect_run", { run_id })).data;
+    assert.equal(inspected.outcome, "uncertain");
+    assert.equal(inspected.resolved, false);
+    assert.equal((await call("robot_status")).data.pending_run_id, run_id);
+  }
+  await unresolved();
+  arm.last_command = { ...move, command_id: "other" };
+  await unresolved();
+  arm.last_command = move;
+  arm.mode = "moving";
+  await unresolved();
+  arm.mode = "holding";
+  arm.fault = "fault";
+  await unresolved();
+  arm.fault = null;
+  f.config.live = false;
+  arm.sampled_unix_nano = "1";
+  await unresolved();
+  arm.sampled_unix_nano = finished;
+  await unresolved();
+  f.config.live = true;
+  run.steps[0].push({ arm: "arm", record: { ...move, phase: { kind: "outcome_unknown", detail: null, finished_unix_nano: finished } } });
+  await unresolved();
+  run.steps[0].pop();
+  f.config.controller = "other";
+  await unresolved();
+  f.config.controller = "main";
+  const original = f.config.instance;
+  f.config.instance = crypto.randomUUID();
+  const replacement = await f.connect({ RUA_INSTANCE_ID: f.config.instance });
+  assert.equal((await replacement.call("inspect_run", { run_id })).data.resolved, false);
+  f.config.instance = original;
+  const inspected = (await call("inspect_run", { run_id })).data;
+  assert.equal(inspected.outcome, "stopped");
+  assert.equal(inspected.sdk_outcome, "uncertain");
+  assert.equal(inspected.resolved, true);
+  assert.match(JSON.stringify(inspected.reconciliation), /issued/);
+  assert.equal((await call("robot_status")).data.pending_run_id, null);
+  assert((await call("observe_robot")).data.observation_id);
+  assert.equal(f.jobs.length, 1);
+});

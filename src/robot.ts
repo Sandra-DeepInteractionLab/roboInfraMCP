@@ -87,9 +87,32 @@ export function robot(config: Config) {
   }
 
   async function controlTarget() {
-    if (!config.profile || !config.instance || !config.configured) return false;
+    if (!config.profile || !config.instance || !config.configured) return;
     const [target, current] = await Promise.all([identity(), state()]);
-    return target.verified && current.robot === config.profile && !!selected(current);
+    if (target.verified && current.robot === config.profile) return selected(current);
+  }
+
+  // An authority change alone is inconclusive. Reconcile only a measured
+  // stop of one move with a newer idle sample from the original controller.
+  async function confirmedStop(run: JobRun, originalInstance: string) {
+    if (run.phase.state !== "stopped" || run.phase.failure.stage !== "authority" ||
+        originalInstance !== config.instance || run.phase.failure.step !== run.steps.length - 1) return;
+    if (!run.steps.every((step, index) => step.length > 0 && step.every(entry =>
+      entry.arm === arm && entry.record.phase.kind === "finished" &&
+      entry.record.phase.completion.outcome === (index === run.steps.length - 1 ? "stopped" : "completed")
+    ))) return;
+    const final = run.steps.at(-1);
+    if (final?.length !== 1) return;
+    const { command_id, command, phase } = final[0].record;
+    if (!command_id || command.kind !== "move" || phase.kind !== "finished" || !phase.achieved?.joints.length) return;
+    const live = await controlTarget().catch(() => undefined);
+    const last = live?.last_command;
+    const finished = phase.completion.finished_unix_nano;
+    if (!live?.sampled_unix_nano || readiness(live).length || last?.command_id !== command_id ||
+        last.command.kind !== "move" || last.phase.kind !== "finished" ||
+        last.phase.completion.outcome !== "stopped" || last.phase.completion.finished_unix_nano !== finished ||
+        BigInt(live.sampled_unix_nano) <= BigInt(finished)) return;
+    return { command_id, finished_unix_nano: finished, sampled_unix_nano: live.sampled_unix_nano, mode: live.mode };
   }
 
   async function status() {
@@ -234,7 +257,8 @@ export function robot(config: Config) {
         return reply({ status: answer.status === "accepted" ? "requested" : "refused", answer }, [], answer.status === "refused");
       }
       const run_id = String(args.run_id);
-      if (!journal.owns(run_id)) return failure("unknown_run");
+      const originalInstance = journal.instance(run_id);
+      if (!originalInstance) return failure("unknown_run");
       if (name === "cancel_run") {
         invalidate();
         if (!(await controlTarget())) return failure("target_unverified");
@@ -255,6 +279,13 @@ export function robot(config: Config) {
       const run = await client.inspectRun(run_id);
       if (run.id !== run_id || run.arms.length !== 1 || run.arms[0] !== arm) return failure("run_mismatch");
       const result = finishState(run);
+      if (result.outcome === "uncertain") {
+        const reconciliation = await confirmedStop(run, originalInstance);
+        if (reconciliation) {
+          journal.finish(run_id);
+          return reply({ run_id, run, units, sdk_outcome: result.outcome, outcome: "stopped", resolved: true, reconciliation });
+        }
+      }
       if (result.resolved) journal.finish(run_id);
       return reply({ run_id, run, units, ...result });
     } catch {
