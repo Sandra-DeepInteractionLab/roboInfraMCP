@@ -68,7 +68,7 @@ Use the same state directory for MCP processes targeting the same arm. The defau
 
 - If a write lock outlasts the five-second cleanup window, wait for contention to clear and use `robot_status` to get the pending ID. For a confirmed unsent reservation, call `cancel_run` with that ID. `not_submitted` confirms the reservation is cleared. For a dispatched or uncertain run, use `inspect_run` or `inspect_trace` and fresh feedback to confirm its disposition.
 - An exclusive SQLite lock can also block reads. If cancellation cannot verify the pending run, it returns `journal_unavailable` and sends no cancellation request. The target-verified `stop` path remains available. Retry cancellation or inspection after the lock clears. An absent `pending_run_id` in an error response leaves pending status unknown.
-- If an interruption reports `peer_invalidation_failed`, confirm the controller outcome and pause new submissions until the shared state directory is writable and peer processes have discarded their prior observations.
+- If an interruption reports `peer_invalidation_failed`, confirm the controller outcome and pause new submissions until the shared state directory is writable and peer processes have discarded their prior observations. The peer warning is retained if the controller reply is lost. When the journal is also unreadable, the `warnings` array includes both warnings and `pending_run_id` is omitted.
 
 ## Exercise the MuJoCo fixture
 

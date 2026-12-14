@@ -1,6 +1,6 @@
 # v0.1 Implementation scope
 
-**Status** · Offline regression tests, MuJoCo smoke, and independent QA of the exclusive-lock response passed at `3b5016a`. Independent QA passed the 11 earlier dispatch, feedback, and contention cases at `fc8cd84`. Operator-supervised physical SO-101 acceptance remains pending.
+**Status** · Offline regression tests, MuJoCo smoke, and focused independent QA passed at `5553ab7`. Earlier independent QA verified the exclusive-lock response at `3b5016a` and 11 cases at `fc8cd84`. Operator-supervised physical SO-101 acceptance remains pending.
 
 ## Goal and planned work
 
@@ -20,9 +20,13 @@ Run the checks through an MCP client over stdio. Record the MCP revision, RUA re
 
 | Environment | Required acceptance checks | Evidence and status |
 | --- | --- | --- |
-| Offline with scripted backend responses | Discover and call the tools through MCP. Verify the local deployment restriction, schema validation, target readiness and camera discovery, metadata preservation, and run ID correlation across inspection and trace. Exercise target mismatch, stale or incomplete feedback, invalid camera payloads, upstream timeout, and partial or lost replies. Verify no motion dispatch on failed preconditions, no duplicate submission after an ambiguous response, and delivery of stop while a job is pending. | **Passed on `3b5016a`.** Typecheck, 32 [server](../test/server.test.ts) and [evidence](../test/evidence.test.ts) tests, and independent QA of the exclusive-lock response passed. The 11 original QA retests passed at `fc8cd84`. |
-| RUA MuJoCo | Discover the configured simulated arm and camera status. Observe, preview without moving, and submit a bounded job. Verify its terminal result against fresh observed state. Exercise cancellation and stop on separate runs and retrieve terminal records and traces by run ID. | **Passed on `3b5016a`.** [Simulator smoke evidence](#simulator-smoke-evidence) covers both cameras, preview, completed motion, cancellation, stop, and trace lookup through stdio. |
+| Offline with scripted backend responses | Discover and call the tools through MCP. Verify the local deployment restriction, schema validation, target readiness and camera discovery, metadata preservation, and run ID correlation across inspection and trace. Exercise target mismatch, stale or incomplete feedback, invalid camera payloads, upstream timeout, and partial or lost replies. Verify no motion dispatch on failed preconditions, no duplicate submission after an ambiguous response, and delivery of stop while a job is pending. | **Passed on `5553ab7`.** Typecheck and 38 [server](../test/server.test.ts) and [evidence](../test/evidence.test.ts) tests passed on both Node.js versions. The five warning regressions failed before the correction and passed after it. |
+| RUA MuJoCo | Discover the configured simulated arm and camera status. Observe, preview without moving, and submit a bounded job. Verify its terminal result against fresh observed state. Exercise cancellation and stop on separate runs and retrieve terminal records and traces by run ID. | **Passed on `5553ab7`.** [Simulator smoke evidence](#simulator-smoke-evidence) covers both cameras, preview, completed motion, cancellation, stop, and trace lookup through stdio. |
 | Physical SO-101, operator-supervised | Confirm the configured arm and readiness. Verify that MCP cannot enable the arm and that motion requests are denied while it is disabled. After the operator enables the arm, observe feedback and camera status, preview without moving, and run an operator-approved bounded job. Exercise cancellation and stop on separate supervised runs and confirm the resulting states from fresh controller feedback. | Operator record, MCP transcript, observed and achieved state, terminal run records and trace references. **Pending.** |
+
+### Offline integration evidence
+
+RobHarness `3221297` exercised all nine tools through `runMcpExchange` with scripted model responses and a scripted RUA loopback fixture. The chain used the real MCP stdio server and local RUA SDK before the changes at `05cf8d9` and after them at `5553ab7`. It verified one job POST, JPEG content, structured results, and matching run and trace IDs. A separate offline probe advanced the clock by two seconds immediately after the SQLite dispatch claim. No POST occurred and no pending reservation remained.
 
 ### Independent QA
 
@@ -41,9 +45,11 @@ Independent QA confirmed all 11 fixes at `fc8cd84`. With a 1,400 ms writer lock,
 
 At `3b5016a`, independent QA passed typecheck, six focused tests, and separate stdio probes. Two clients returned `journal_unavailable` with the correct run IDs in 12–14 ms under an exclusive lock. No cancellation reached RUA during the lock, and target-verified stop remained available. After unlock, one cancellation per run reached RUA and each run stayed pending until terminal inspection. The writer-lock and 2,450 ms recovery regressions passed again.
 
+At `5553ab7`, independent QA passed typecheck, 10 targeted tests, and eight lost-reply probes on Node.js 22.22.2. Warning and ID preservation, isolation between calls, and profile and inspection parity held. A truncated `stop` response caused a second `/commands` POST with the same operation ID in the scripted fixture. The [pinned SDK and server behavior](architecture.md#handling-pending-runs) explain the retry and deduplication. The probe did not establish duplicate controller execution.
+
 ### Simulator smoke evidence
 
-The [smoke script](../scripts/sim-smoke.ts) passed at `3b5016a` on Node.js 22.22.2 and 25.8.1 using instance `c41f41ca-028c-4483-afbb-899b9309c041`, the local [launcher](../scripts/sim-start.py), RUA source at `16dd7f9`, and TypeScript SDK 0.2.3.
+The [smoke script](../scripts/sim-smoke.ts) passed at `5553ab7` on Node.js 22.22.2 and 25.8.1 using instance `4c560894-1d5c-4e85-befa-790afe6ba52e`, the local [launcher](../scripts/sim-start.py), RUA source at `16dd7f9`, and TypeScript SDK 0.2.3. The fixture shut down cleanly. An earlier smoke run at `3b5016a` passed on both Node.js versions.
 
 The representative trace and gripper evidence below is from `fc8cd84` on Node.js 22.22.2. Instance `46e95143-9a80-4f77-8610-b74caec5a8af` returned JPEGs for `sim_overview` and `sim_wrist`. The pose preview left the arm's last command ID unchanged. Each run returned a matching trace and a fresh holding sample after the recorded finish.
 
