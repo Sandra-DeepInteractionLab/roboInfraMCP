@@ -319,9 +319,17 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
       }
       if (result.resolved) journal.finish(run_id);
       return reply({ ...evidence, ...result });
-    } catch {
-      // Avoid leaking server error bodies, raw request payloads or camera data.
-      return failure("rua_request_failed", { tool: name, pending_run_id: journal.pending() ?? null });
+    } catch (error) {
+      // Never retry the failing journal read just to format an error.
+      const details: Data = { tool: name };
+      if (typeof args.run_id === "string") details.run_id = args.run_id;
+      if (error instanceof Error && "code" in error && error.code === "ERR_SQLITE_ERROR") {
+        return failure("journal_unavailable", details);
+      }
+      // Preserve the original RUA failure when pending status is unknowable.
+      try { details.pending_run_id = journal.pending() ?? null; }
+      catch { details.warning = "journal_unavailable"; }
+      return failure("rua_request_failed", details);
     }
   }
   return { call, close() { client.close(); journal.close(); } };

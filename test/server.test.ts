@@ -504,3 +504,28 @@ test("stop reports degraded peer protection and still reaches RUA on marker fail
   assert.equal(data.warning, "peer_invalidation_failed");
   assert.equal(f.requests.filter(path => path === "/commands").length, 2);
 });
+
+test("exclusive journal lock blocks cancellation safely and leaves verified stop available", async t => {
+  const f = await fixture(t);
+  const { call } = await f.connect();
+  const id = (await call("observe_robot")).data.observation_id;
+  const { run_id } = (await call("run_job", job(id))).data;
+  const db = new DatabaseSync(join(f.env.RUA_STATE_DIR, "runs.sqlite"));
+  try {
+    db.exec("BEGIN EXCLUSIVE");
+    const blocked = await call("cancel_run", { run_id }, true);
+    assert.deepEqual(blocked.data, { error: "journal_unavailable", tool: "cancel_run", run_id });
+    assert.doesNotMatch(JSON.stringify(blocked.content), /database|sqlite|locked/i);
+    assert(!f.requests.some(path => path.endsWith("/cancel")));
+    assert.equal((await call("stop")).data.status, "requested");
+    assert(f.requests.includes("/commands"));
+    f.config.redirect = true;
+    const failed = await call("robot_status", {}, true);
+    assert.equal(failed.data.error, "rua_request_failed");
+    assert(!("pending_run_id" in failed.data));
+    f.config.redirect = false;
+  } finally { db.close(); }
+  assert.equal((await call("robot_status")).data.pending_run_id, run_id);
+  assert.equal((await call("cancel_run", { run_id })).data.status, "requested");
+  assert.equal(f.requests.filter(path => path.endsWith("/cancel")).length, 1);
+});
