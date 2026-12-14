@@ -11,6 +11,7 @@ This local Model Context Protocol (MCP) server gives a client access to one oper
 ## Install and check the MCP server
 
 Use Node.js 22.19.0 or later and npm. Offline checks and the MuJoCo smoke passed on Node.js 22.22.2 and 25.8.1. Install the locked dependencies and run the offline checks from this repository.
+The install includes Sharp's native image decoder. A clean install loaded Sharp and libvips on Apple Silicon with Node.js 22.22.2.
 
 ```sh
 npm ci
@@ -60,6 +61,14 @@ export RUA_CAMERAS='sim_overview,sim_wrist'
 ```
 
 Launch `node src/index.ts` from the MCP checkout as the client's stdio subprocess, or give the client the absolute path to `src/index.ts`. The client can call `robot_status`, `list_cameras`, and `observe_robot` before any motion. RUA's `/state` does not expose the deployment mode. The server pairs the operator's launch configuration with the pinned RUA instance and checks the configured controller and arm. See [runtime architecture](docs/architecture.md) for the remaining readiness checks.
+
+Use the same state directory for MCP processes targeting the same arm. The default is `.local/mcp/`. If you set `RUA_STATE_DIR`, use the same absolute path across those processes so they can coordinate pending runs and interruptions.
+
+### Recover a pending run
+
+- If a write lock outlasts the five-second cleanup window, wait for contention to clear and use `robot_status` to get the pending ID. For a confirmed unsent reservation, call `cancel_run` with that ID. `not_submitted` confirms the reservation is cleared. For a dispatched or uncertain run, use `inspect_run` or `inspect_trace` and fresh feedback to confirm its disposition.
+- An exclusive SQLite lock can also block reads. If cancellation cannot verify the pending run, it returns `journal_unavailable` and sends no cancellation request. The target-verified `stop` path remains available. Retry cancellation or inspection after the lock clears. An absent `pending_run_id` in an error response leaves pending status unknown.
+- If an interruption reports `peer_invalidation_failed`, confirm the controller outcome and pause new submissions until the shared state directory is writable and peer processes have discarded their prior observations.
 
 ## Exercise the MuJoCo fixture
 
