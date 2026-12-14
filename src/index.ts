@@ -7,8 +7,7 @@ import { tools } from "./tools.ts";
 
 async function main() {
   const config = configuration(process.env);
-  restrictTransport(config);
-  const target = robot(config);
+  const target = robot(config, restrictTransport(config));
   const server = new Server({ name: "robo-infra-mcp", version: "0.1.0" }, { capabilities: { tools: {} } });
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
   server.setRequestHandler(CallToolRequestSchema, ({ params }, extra) =>

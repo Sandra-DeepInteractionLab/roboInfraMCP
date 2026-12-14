@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { configuration } from "../src/config.ts";
+import { configuration, restrictTransport } from "../src/config.ts";
+import { DatabaseSync } from "node:sqlite";
+import { join } from "node:path";
 import { fixture } from "./fixture.ts";
 
 const job = (observation_id: unknown) => ({
@@ -25,9 +27,9 @@ test("stdio tools, observations, preview and SDK job admission, cancellation and
   assert.deepEqual((await call("list_cameras")).data.cameras, [{ name: "wrist", available: true }]);
   const snapshot = await call("observe_robot");
   assert.equal(snapshot.content[1].type, "image");
-  assert.equal(snapshot.content[1].data, "/9j/2Q==");
+  assert.equal(snapshot.content[1].data, f.config.jpeg);
   assert.match(JSON.stringify(snapshot.data.cameras), /captured_at_unix_ns/);
-  assert(!JSON.stringify(snapshot.data).includes("/9j/2Q=="));
+  assert(!JSON.stringify(snapshot.data).includes(f.config.jpeg));
   assert(snapshot.data.observation_id);
   const poses = [{ pose: { position_mm: [180, 0, 160] } }];
   const preview = await call("preview_pose", { poses });
@@ -63,7 +65,7 @@ test("stdio tools, observations, preview and SDK job admission, cancellation and
   assert.equal(history.data.missed_samples, 1);
   assert.equal(history.data.observation_id, undefined);
   assert.equal(history.content[1].type, "image");
-  assert(!JSON.stringify(history.data).includes("/9j/2Q=="));
+  assert(!JSON.stringify(history.data).includes(f.config.jpeg));
   assert.equal(f.jobs.length, 1);
 });
 
@@ -235,7 +237,7 @@ test("authority stop needs a measured, fully finished move and matching fresh id
     command: { kind: "move", destination_joints: [0], destination_position: null, destination_quaternion: null,
       joint_speed: 1, path_limited: null, pose_limited: null, group_id: null },
     phase: { kind: "finished", completion: { outcome: "stopped", finished_unix_nano: finished, detail: null, gripper: null },
-      achieved: { sampled_at: Date.now()/1000, joints: [0], orientation: null, position: null, quaternion: null,
+      achieved: { sampled_at: Date.now()/1000, joints: [0,0,0,0,0], orientation: null, position: null, quaternion: null,
         joint_error_radians: null, joint_errors_radians: null, position_error_meters: null, orientation_error_radians: null } },
   } satisfies NonNullable<typeof arm.last_command>;
   run.phase = { state: "stopped", failure: { stage: "authority", step: 0, detail: "authority changed" } };
@@ -281,4 +283,139 @@ test("authority stop needs a measured, fully finished move and matching fresh id
   assert.equal((await call("robot_status")).data.pending_run_id, null);
   assert((await call("observe_robot")).data.observation_id);
   assert.equal(f.jobs.length, 1);
+});
+
+for (const interrupt of ["stop", "cancel_run", "stale", "disconnect"] as const) {
+  test(`unsent submission is withdrawn on ${interrupt} during the SDK instance read`, async t => {
+    const f = await fixture(t);
+    const { call } = await f.connect();
+    const other = interrupt === "cancel_run" ? await f.connect() : undefined;
+    const id = (await call("observe_robot")).data.observation_id;
+    f.config.instancesUntilPause = 2; // status preflight, then the SDK's final read
+    const start = call("run_job", job(id), true);
+    await Promise.race([f.paused, start.then(() => assert.fail("expected SDK read"))]);
+    const run_id = (await call("robot_status")).data.pending_run_id;
+    assert(run_id);
+    if (interrupt === "stop") {
+      assert.equal((await call("stop")).data.status, "requested");
+      assert(f.requests.includes("/commands"));
+    } else if (interrupt === "cancel_run") {
+      const canceled = await other!.call("cancel_run", { run_id });
+      assert.equal(canceled.data.status, "not_submitted");
+      assert(!f.requests.some(path => path.endsWith("/cancel")));
+    } else if (interrupt === "stale") {
+      await new Promise(resolve => setTimeout(resolve, 1700));
+    }
+    f.resume(interrupt !== "disconnect");
+    assert.equal((await start).data.error, "job_not_submitted");
+    assert(!f.requests.includes("/job-runs"));
+    assert.equal((await call("robot_status")).data.pending_run_id, null);
+    assert((await call("observe_robot")).data.observation_id);
+  });
+}
+
+test("truncated 200 response never resends the job and keeps recovery pending", async t => {
+  const f = await fixture(t);
+  f.config.truncate = true;
+  const { call } = await f.connect();
+  const result = await call("run_job", job((await call("observe_robot")).data.observation_id), true);
+  assert.equal(result.data.error, "submission_unknown");
+  assert.equal(f.requests.filter(path => path === "/job-runs").length, 1);
+  assert.equal((await call("robot_status")).data.pending_run_id, f.run().id);
+});
+
+test("rejection evidence from a different instance cannot clear a pending operation", async t => {
+  const f = await fixture(t);
+  f.config.refusal = 409;
+  const { call } = await f.connect();
+  const { run_id } = (await call("run_job", job((await call("observe_robot")).data.observation_id), true)).data;
+  f.config.traceInstance = crypto.randomUUID();
+  assert.equal((await call("inspect_trace", { run_id }, true)).data.error, "trace_mismatch");
+  assert.equal((await call("robot_status")).data.pending_run_id, run_id);
+  assert.equal((await call("observe_robot")).data.observation_id, null);
+  f.config.traceInstance = f.config.instance;
+  assert.equal((await call("inspect_trace", { run_id })).data.outcome, "refused");
+  assert.equal((await call("robot_status")).data.pending_run_id, null);
+});
+
+test("only a matching conclusive durable trace can reconcile an expired live run", async t => {
+  const f = await fixture(t);
+  const { call } = await f.connect();
+  const { run_id } = (await call("run_job", job((await call("observe_robot")).data.observation_id))).data;
+  f.config.expired = true;
+  await call("inspect_run", { run_id }, true);
+  f.run().phase = { state: "stopped", failure: { stage: "admission_unknown", step: 0, detail: "unknown" } };
+  assert.equal((await call("inspect_trace", { run_id })).data.resolved, false);
+  f.run().phase = { state: "canceled", step: 0 };
+  for (const key of ["traceArm", "traceRunId", "traceInstance"] as const) {
+    f.config[key] = crypto.randomUUID();
+    await call("inspect_trace", { run_id }, true);
+    assert.equal((await call("robot_status")).data.pending_run_id, run_id);
+    f.config[key] = "";
+  }
+  const trace = await call("inspect_trace", { run_id });
+  assert.equal(trace.data.outcome, "canceled");
+  assert.equal(trace.data.resolved, true);
+  assert.equal((await call("robot_status")).data.pending_run_id, null);
+  assert((await call("observe_robot")).data.observation_id);
+});
+
+test("legacy pending entries remain protected after journal upgrade", async t => {
+  const f = await fixture(t);
+  const db = new DatabaseSync(join(f.env.RUA_STATE_DIR, "runs.sqlite"));
+  db.exec("CREATE TABLE runs(target TEXT, run_id TEXT PRIMARY KEY, request_id TEXT, instance TEXT, pending INTEGER)");
+  const run_id = crypto.randomUUID();
+  db.prepare("INSERT INTO runs VALUES (?,?,?,?,1)").run(
+    JSON.stringify([f.env.RUA_API_URL, "main", "arm"]), run_id, "old", f.config.instance);
+  db.close();
+  const { call } = await f.connect();
+  assert.equal((await call("robot_status")).data.pending_run_id, run_id);
+  await call("stop");
+  assert.equal((await call("robot_status")).data.pending_run_id, run_id);
+  assert.equal((await call("observe_robot")).data.observation_id, null);
+});
+
+test("the dispatch gate rejects unrelated origins, Request objects and unknown job encodings", async t => {
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  let sent = 0;
+  globalThis.fetch = async () => { sent++; return new Response(); };
+  const config = configuration({ RUA_INSTANCE_ID: "pinned" });
+  const permit = restrictTransport(config);
+  permit("op", () => true);
+  const url = config.origin + "/job-runs";
+  const body = JSON.stringify({ request_id: "op", server_instance_id: "pinned" });
+  await assert.rejects(fetch(new Request(url, { method: "POST", body })));
+  await assert.rejects(fetch(url, { method: "POST", body: new Blob([body]) }));
+  await assert.rejects(fetch("http://127.0.0.1:1/job-runs", { method: "POST", body }));
+  await assert.rejects(fetch(url, { method: "POST", body: "{}" }));
+  assert.equal(sent, 0);
+  await fetch(url, { method: "POST", body });
+  await assert.rejects(fetch(url, { method: "POST", body }));
+  assert.equal(sent, 1);
+});
+
+test("feedback expiring while SQLite waits for the dispatch lock blocks the POST", async t => {
+  const f = await fixture(t);
+  const { call } = await f.connect();
+  const id = (await call("observe_robot")).data.observation_id;
+  f.config.instancesUntilPause = 2;
+  f.config.live = false;
+  f.config.arm.sampled_unix_nano = String(BigInt(Date.now() - 1000) * 1_000_000n);
+  const start = call("run_job", job(id), true);
+  await Promise.race([f.paused, start.then(() => assert.fail("expected SDK read"))]);
+  const db = new DatabaseSync(join(f.env.RUA_STATE_DIR, "runs.sqlite"));
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    f.resume();
+    await new Promise(resolve => setTimeout(resolve, 700));
+    db.exec("COMMIT");
+  } finally {
+    db.close();
+  }
+  assert.equal((await start).data.error, "job_not_submitted");
+  assert(!f.requests.includes("/job-runs"));
+  f.config.live = true;
+  assert.equal((await call("robot_status")).data.pending_run_id, null);
+  assert((await call("observe_robot")).data.observation_id);
 });

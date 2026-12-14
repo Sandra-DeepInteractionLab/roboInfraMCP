@@ -6,7 +6,8 @@ import {
   type RobotState, type RuaClient,
 } from "hebbian-rua";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import type { Config } from "./config.ts";
+import type { Config, restrictTransport } from "./config.ts";
+import { hasJointFeedback, validJpeg } from "./evidence.ts";
 import { openJournal } from "./journal.ts";
 import { valid } from "./tools.ts";
 
@@ -31,14 +32,14 @@ function failure(error: string, details: Data = {}) {
   return reply({ error, ...details }, [], true);
 }
 
-function readiness(arm?: ArmState) {
+function readiness(state: RobotState, arm?: ArmState) {
   const blockers: string[] = [];
   if (!arm) return ["arm_missing"];
   if (arm.mode !== "holding") blockers.push("arm_" + arm.mode);
   if (arm.fault || arm.active_trip || arm.recovery_issue || arm.interlocks.length || arm.active_command) {
     blockers.push("arm_blocked");
   }
-  if (!arm.measured_joints.length || !fresh(arm.sampled_unix_nano)) blockers.push("feedback_unavailable_or_stale");
+  if (!hasJointFeedback(state, arm) || !fresh(arm.sampled_unix_nano)) blockers.push("feedback_unavailable_or_stale");
   return blockers;
 }
 
@@ -65,7 +66,7 @@ function finishState(run: JobRun) {
     resolved: !uncertain && ["completed", "canceled", "stopped"].includes(run.phase.state) };
 }
 
-export function robot(config: Config) {
+export function robot(config: Config, permitJob: ReturnType<typeof restrictTransport>) {
   const { origin, arm, controller, cameras } = config;
   const client = createRuaClient(origin);
   const journal = openJournal(config);
@@ -89,7 +90,7 @@ export function robot(config: Config) {
   async function controlTarget() {
     if (!config.profile || !config.instance || !config.configured) return;
     const [target, current] = await Promise.all([identity(), state()]);
-    if (target.verified && current.robot === config.profile) return selected(current);
+    if (target.verified && current.robot === config.profile && selected(current)) return current;
   }
 
   // An authority change alone is inconclusive. Reconcile only a measured
@@ -105,10 +106,13 @@ export function robot(config: Config) {
     if (final?.length !== 1) return;
     const { command_id, command, phase } = final[0].record;
     if (!command_id || command.kind !== "move" || phase.kind !== "finished" || !phase.achieved?.joints.length) return;
-    const live = await controlTarget().catch(() => undefined);
+    const current = await controlTarget().catch(() => undefined);
+    if (!current) return;
+    const live = selected(current);
     const last = live?.last_command;
     const finished = phase.completion.finished_unix_nano;
-    if (!live?.sampled_unix_nano || readiness(live).length || last?.command_id !== command_id ||
+    if (!live?.sampled_unix_nano || readiness(current, live).length || last?.command_id !== command_id ||
+        phase.achieved.joints.length !== live.measured_joints.length ||
         last.command.kind !== "move" || last.phase.kind !== "finished" ||
         last.phase.completion.outcome !== "stopped" || last.phase.completion.finished_unix_nano !== finished ||
         BigInt(live.sampled_unix_nano) <= BigInt(finished)) return;
@@ -120,7 +124,7 @@ export function robot(config: Config) {
       identity(), state(), cameras.length ? cameraList() : [],
     ]);
     const live = selected(current);
-    const blockers = readiness(live);
+    const blockers = readiness(current, live);
     if (!target.verified || !config.profile || current.robot !== config.profile) blockers.push("target_unverified");
     if (cameras.some(name => !available.some(c => c.name === name && c.available))) blockers.push("camera_unavailable");
     const pending = journal.pending();
@@ -144,6 +148,9 @@ export function robot(config: Config) {
       if (!run_id) return failure("no_previous_job");
       const history = await client.getJobCameraHistory?.(run_id, signal);
       if (!history) return failure("history_unavailable", { run_id });
+      for (const { frame } of history.images) {
+        if (!await validJpeg(frame.jpeg_base64)) return failure("invalid_camera_image");
+      }
       const frames = history.images.map(item => ({ ...item, frame: frame(item.frame) }));
       return reply({ source: "last_job_run", run_id, ...history, images: frames }, images);
     }
@@ -154,8 +161,11 @@ export function robot(config: Config) {
       arms: [arm], required_cameras: [...cameras], optional_cameras: [],
     }, signal);
     if (captured.status !== "observation_captured") return failure(captured.status, { detail: captured });
+    for (const image of Object.values(captured.cameras)) {
+      if (!await validJpeg(image.jpeg_base64)) return failure("invalid_camera_image");
+    }
     const live = selected(captured.state);
-    const blockers = readiness(live);
+    const blockers = readiness(captured.state, live);
     if (!target.verified || !config.profile || config.profile !== captured.state.robot) blockers.push("target_unverified");
     const simulator = target.verified && config.deployment === "simulator" && !!config.profile && config.profile === captured.state.robot;
     const records = Object.entries(captured.cameras).map(([name, image]) => ({
@@ -202,18 +212,23 @@ export function robot(config: Config) {
     const { observation_id: _, ...input } = args;
     const submission = Promise.withResolvers<CallToolResult>();
     const wait = new AbortController();
-    let reserved: string | undefined;
+    let dispatched: string | undefined;
 
     // Keep the SDK's argument conversion, camera requirements and revision
     // checks. Hand the run ID to MCP at admission instead of occupying a call
     // until every step finishes. Aborting only the SDK wait leaves RUA in charge.
     const connection: RuaClient = { ...client, async startJobExecution(job, purpose, capture, options) {
       const id = options?.operationId;
-      if (!id || signal.aborted || checkedGeneration !== generation || !fresh(now.sampled_unix_nano) ||
-          !journal.reserve(id, request, now.instance_id)) throw new Error("Submission preempted");
-      reserved = id;
+      const stillValid = () => !signal.aborted && checkedGeneration === generation &&
+        saved.expires > performance.now() && fresh(now.sampled_unix_nano);
+      if (!id || !stillValid() || !journal.reserve(id, request, now.instance_id)) throw new Error("Submission preempted");
+      const revoke = permitJob(id, () => {
+        if (!stillValid() || !journal.dispatch(id, stillValid)) return false;
+        dispatched = id;
+        return true;
+      });
       const handle = await client.startJobExecution(job, purpose, capture, options).catch(error => {
-        if (error instanceof RuaHttpError) {
+        if (dispatched && error instanceof RuaHttpError) {
           // RUA's 409 can denote a previously submitted operation. Keep it
           // pending until a durable rejection or terminal record is inspected.
           const refused = [400, 422].includes(error.status);
@@ -224,6 +239,11 @@ export function robot(config: Config) {
           }));
         }
         throw error;
+      }).finally(() => {
+        revoke();
+        // A failed SDK instance read never reached the POST. Once transport
+        // claimed dispatch, only positive RUA evidence can clear the journal.
+        if (!dispatched) journal.withdraw(id);
       });
       if (handle.id !== id) throw new Error("Run ID mismatch");
       submission.resolve(reply({ status: "accepted", operation_id: id, run_id: id }));
@@ -233,8 +253,8 @@ export function robot(config: Config) {
     try {
       const execution = view.execute([{ id: request, name: "run_job", arguments: input }],
         { [arm]: saved.arm.revision });
-      return await Promise.race([submission.promise, execution.then(() => reserved
-        ? failure("submission_unknown", { operation_id: reserved, run_id: reserved })
+      return await Promise.race([submission.promise, execution.then(() => dispatched
+        ? failure("submission_unknown", { operation_id: dispatched, run_id: dispatched })
         : failure("job_not_submitted", { pending_run_id: journal.pending() }))]);
     } finally {
       wait.abort();
@@ -253,6 +273,8 @@ export function robot(config: Config) {
       if (name === "stop") {
         invalidate();
         if (!(await controlTarget())) return failure("target_unverified");
+        const pending = journal.pending();
+        if (pending) journal.withdraw(pending);
         const answer = await client.arm(arm, { waitForOutcome: false }).stop();
         return reply({ status: answer.status === "accepted" ? "requested" : "refused", answer }, [], answer.status === "refused");
       }
@@ -263,31 +285,33 @@ export function robot(config: Config) {
         invalidate();
         if (!(await controlTarget())) return failure("target_unverified");
         if (journal.pending() !== run_id) return failure("run_not_pending");
+        if (journal.withdraw(run_id)) return reply({ status: "not_submitted", run_id });
         await client.cancelJobRun(run_id);
         return reply({ status: "requested", run_id });
       }
-      if (name === "inspect_trace") {
-        const trace = await client.inspectExecutionTrace(run_id);
-        if (trace.run_id !== run_id) return failure("trace_mismatch");
-        if (trace.rejection && !trace.run) {
-          journal.finish(run_id);
-          return reply({ run_id, trace, units, outcome: "refused" });
-        }
-        return reply({ run_id, trace, units });
+      if (name !== "inspect_run" && name !== "inspect_trace") return failure("unknown_tool");
+      const trace = name === "inspect_trace" ? await client.inspectExecutionTrace(run_id) : undefined;
+      if (trace && (trace.run_id !== run_id || trace.server_instance_id !== originalInstance ||
+          (trace.rejection && trace.run))) return failure("trace_mismatch");
+      if (trace && !trace.run) {
+        if (!trace.rejection) return reply({ run_id, trace, units, resolved: false });
+        journal.finish(run_id);
+        return reply({ run_id, trace, units, outcome: "refused", resolved: true });
       }
-      if (name !== "inspect_run") return failure("unknown_tool");
-      const run = await client.inspectRun(run_id);
-      if (run.id !== run_id || run.arms.length !== 1 || run.arms[0] !== arm) return failure("run_mismatch");
+      const run = trace?.run ?? await client.inspectRun(run_id);
+      if (run.id !== run_id || run.arms.length !== 1 || run.arms[0] !== arm ||
+          run.steps.some(step => step.some(entry => entry.arm !== arm))) return failure("run_mismatch");
+      const evidence = trace ? { run_id, trace, units } : { run_id, run, units };
       const result = finishState(run);
       if (result.outcome === "uncertain") {
         const reconciliation = await confirmedStop(run, originalInstance);
         if (reconciliation) {
           journal.finish(run_id);
-          return reply({ run_id, run, units, sdk_outcome: result.outcome, outcome: "stopped", resolved: true, reconciliation });
+          return reply({ ...evidence, sdk_outcome: result.outcome, outcome: "stopped", resolved: true, reconciliation });
         }
       }
       if (result.resolved) journal.finish(run_id);
-      return reply({ run_id, run, units, ...result });
+      return reply({ ...evidence, ...result });
     } catch {
       // Avoid leaking server error bodies, raw request payloads or camera data.
       return failure("rua_request_failed", { tool: name, pending_run_id: journal.pending() ?? null });

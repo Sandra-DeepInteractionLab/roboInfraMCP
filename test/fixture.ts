@@ -10,6 +10,8 @@ import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { jobSchema, submitJobRunRequestSchema, type JobRun, type ArmState } from "hebbian-rua";
 import assert from "node:assert/strict";
 
+// Complete 2×2 black baseline JPEG, including compressed scan data.
+const jpeg = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAACAAIDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAj/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFAEBAAAAAAAAAAAAAAAAAAAAAP/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AJ/AB//Z";
 const timestamp = () => String(BigInt(Date.now()) * 1_000_000n);
 
 export async function fixture(t: TestContext, deployment = "simulator") {
@@ -26,15 +28,18 @@ export async function fixture(t: TestContext, deployment = "simulator") {
     segment: null, tool: null, interlocks: [],
   };
   const config = {
-    arm, instance: crypto.randomUUID(), profile: "test-profile", live: true, camera: true, redirect: false,
+    arm, jpeg, jointNames: ["a","b","c","d","e"], instance: crypto.randomUUID(), profile: "test-profile", live: true, camera: true, redirect: false,
+    instancesUntilPause: 0, truncate: false, expired: false, traceInstance: "", traceArm: "", traceRunId: "",
     controller: "main", staleCamera: false, nullCapture: false, bounds: undefined as number[] | undefined, refusal: 0, hold: false, drop: false, timeout: false,
   };
   const state = () => ({
     arms: [{ ...arm, sampled_unix_nano: config.live ? timestamp() : arm.sampled_unix_nano }],
-    description: null, jaw_closing_axis: "x", joint_names: ["a","b","c","d","e"], max_joint_speed: 1,
+    description: null, jaw_closing_axis: "x", joint_names: config.jointNames, max_joint_speed: 1,
     robot: config.profile, surface_guard: null,
   });
   const submitted = Promise.withResolvers<void>();
+  const paused = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<boolean>();
   const requests: string[] = [];
   const jobs: ReturnType<typeof submitJobRunRequestSchema.parse>[] = [];
   let held: ServerResponse | undefined;
@@ -47,7 +52,13 @@ export async function fixture(t: TestContext, deployment = "simulator") {
     let text = "";
     for await (const data of req) text += data;
     const body = text && JSON.parse(text);
-    if (url === "/instance") return answer({ id: config.instance });
+    if (url === "/instance") {
+      if (config.instancesUntilPause > 0 && --config.instancesUntilPause === 0) {
+        paused.resolve();
+        if (!(await resume.promise)) return res.destroy();
+      }
+      return answer({ id: config.instance });
+    }
     if (url === "/v1/arms") return answer([{ id: "arm", controller_id: config.controller }]);
     if (url === "/state") {
       if (config.timeout) return;
@@ -62,7 +73,7 @@ export async function fixture(t: TestContext, deployment = "simulator") {
       if (!config.camera) return answer({ status: "observation_required_camera_unavailable", camera: "wrist" });
       return answer({
         state: state(), status: "observation_captured", missing_optional_cameras: [],
-        cameras: { wrist: { jpeg_base64: "/9j/2Q==", captured_at_unix_ns: config.nullCapture ? null : config.staleCamera ? "1" : timestamp(),
+        cameras: { wrist: { jpeg_base64: config.jpeg, captured_at_unix_ns: config.nullCapture ? null : config.staleCamera ? "1" : timestamp(),
           retrieved_between_unix_seconds: config.bounds ?? [Date.now()/1000 - 0.1, Date.now()/1000] } },
       });
     }
@@ -86,19 +97,31 @@ export async function fixture(t: TestContext, deployment = "simulator") {
         return answer({ detail: "RAW PRIVATE BODY" });
       }
       if (config.drop) return res.destroy();
+      if (config.truncate) {
+        res.writeHead(200, { "Content-Length": 38 });
+        res.write('"partial');
+        setTimeout(() => res.destroy(), 25);
+        return;
+      }
       if (config.hold) { held = res; return; }
       return answer(run.id);
     }
-    if (run && url === "/job-runs/" + run.id) return answer(run);
+    if (run && url === "/job-runs/" + run.id) {
+      if (config.expired) { res.writeHead(404); return res.end(); }
+      return answer(run);
+    }
     if (run && url === "/job-runs/" + run.id + "/cancel") return res.end();
     if (run && url === "/job-runs/" + run.id + "/images") return answer({
       expires_in_seconds: 42, missed_samples: 1, truncated: false, images: [
         { boundary: "end", camera: "wrist", elapsed_seconds: 1,
-          frame: { jpeg_base64: "/9j/2Q==", captured_at_unix_ns: "1", retrieved_between_unix_seconds: [1, 2] } },
+          frame: { jpeg_base64: config.jpeg, captured_at_unix_ns: "1", retrieved_between_unix_seconds: [1, 2] } },
       ],
     });
     if (run && url === "/job-runs/" + run.id + "/trace") return answer({
-      run_id: run.id, ...(config.refusal ? { rejection: "refused" } : { run }), server_instance_id: config.instance, submitted_unix_nano: timestamp(), recordings: [],
+      run_id: run.id, ...(config.refusal ? { rejection: "refused" } : {
+        run: { ...run, id: config.traceRunId || run.id, arms: config.traceArm ? [config.traceArm] : run.arms },
+      }),
+      server_instance_id: config.traceInstance || config.instance, submitted_unix_nano: timestamp(), recordings: [],
       submission: { purpose: "test", request_fingerprint: "abc",
         request: { kind: "source", job: { steps: run.requested_steps }, await_first_admission: false, expected_revisions: { arm: 7 } } },
     });
@@ -135,6 +158,7 @@ export async function fixture(t: TestContext, deployment = "simulator") {
     rmSync(root, { recursive: true, force: true });
   });
   return {
+    env, paused: paused.promise, resume: (succeed = true) => resume.resolve(succeed),
     connect, config, submitted: submitted.promise, release: () => held?.end(JSON.stringify(run.id)),
     requests, jobs, run: () => run,
   };
