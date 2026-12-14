@@ -513,15 +513,18 @@ test("peer stop during observation prevents a motion grant", async t => {
   assert((await first.call("observe_robot")).data.observation_id);
 });
 
-test("stop reports degraded peer protection and still reaches RUA on marker failure", async t => {
-  const f = await fixture(t);
-  const { call } = await f.connect();
-  await call("stop");
-  const root = f.env.RUA_STATE_DIR;
+function blockMarker(root: string) {
   const marker = readdirSync(root).find(name => name.endsWith(".token"));
   assert(marker);
   renameSync(join(root, marker), join(root, "backup"));
   mkdirSync(join(root, marker));
+}
+
+test("stop reports degraded peer protection and still reaches RUA on marker failure", async t => {
+  const f = await fixture(t);
+  const { call } = await f.connect();
+  await call("stop");
+  blockMarker(f.env.RUA_STATE_DIR);
   const { data } = await call("stop");
   assert.equal(data.status, "requested");
   assert.equal(data.warning, "peer_invalidation_failed");
@@ -551,4 +554,57 @@ test("exclusive journal lock blocks cancellation safely and leaves verified stop
   assert.equal((await call("robot_status")).data.pending_run_id, run_id);
   assert.equal((await call("cancel_run", { run_id })).data.status, "requested");
   assert.equal(f.requests.filter(path => path.endsWith("/cancel")).length, 1);
+});
+
+for (const tool of ["stop", "cancel_run"]) {
+  for (const locked of [false, true]) {
+    test(tool + " preserves peer warning on lost reply with journal " + (locked ? "locked" : "available"), async t => {
+      const f = await fixture(t);
+      const { call } = await f.connect();
+      await call("stop");
+      const id = (await call("observe_robot")).data.observation_id;
+      const { run_id } = (await call("run_job", job(id))).data;
+      blockMarker(f.env.RUA_STATE_DIR);
+      const db = new DatabaseSync(join(f.env.RUA_STATE_DIR, "runs.sqlite"));
+      const args = tool === "cancel_run" ? { run_id } : {};
+      const path = tool === "cancel_run" ? "/job-runs/" + run_id + "/cancel" : "/commands";
+      const before = f.requests.length;
+      try {
+        f.config.dropControl = () => { if (locked) db.exec("BEGIN EXCLUSIVE"); };
+        const { data, content } = await call(tool, args, true);
+        assert.deepEqual(data, {
+          error: "rua_request_failed", tool, ...args, warning: "peer_invalidation_failed",
+          ...(locked ? { warnings: ["peer_invalidation_failed", "journal_unavailable"] } : { pending_run_id: run_id }),
+        });
+        assert.deepEqual(content, [{ type: "text", text: JSON.stringify(data) }]);
+      } finally { db.close(); }
+      assert.equal(f.requests.slice(before).filter(p => p === path).length, 1);
+      assert.equal((await call("robot_status")).data.pending_run_id, run_id);
+    });
+  }
+}
+
+test("cancel_run preserves peer warning when withdrawing an unsent job times out", async t => {
+  const f = await fixture(t);
+  const { call } = await f.connect();
+  await call("stop");
+  const id = (await call("observe_robot")).data.observation_id;
+  f.config.instancesUntilPause = 2;
+  const start = call("run_job", job(id), true);
+  await Promise.race([f.paused, start.then(() => assert.fail("expected SDK read"))]);
+  const run_id = (await call("robot_status")).data.pending_run_id;
+  assert(run_id);
+  blockMarker(f.env.RUA_STATE_DIR);
+  const db = new DatabaseSync(join(f.env.RUA_STATE_DIR, "runs.sqlite"));
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    const { data } = await call("cancel_run", { run_id }, true);
+    assert.deepEqual(data, { error: "journal_unavailable", tool: "cancel_run", run_id, warning: "peer_invalidation_failed" });
+  } finally {
+    db.close();
+    f.resume();
+  }
+  assert.equal((await start).data.error, "job_not_submitted");
+  assert(!f.requests.includes("/job-runs"));
+  assert(!f.requests.some(path => path.endsWith("/cancel")));
 });

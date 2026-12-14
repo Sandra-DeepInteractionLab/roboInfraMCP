@@ -29,6 +29,7 @@ export async function fixture(t: TestContext, deployment = "simulator") {
   };
   const config = {
     arm, jpeg, jointNames: ["a","b","c","d","e"], instance: crypto.randomUUID(), profile: "test-profile", live: true, camera: true, redirect: false,
+    dropControl: undefined as (() => void) | undefined,
     instancesUntilPause: 0, truncate: false, expired: false, traceInstance: "", traceArm: "", traceRunId: "",
     controller: "main", staleCamera: false, nullCapture: false, bounds: undefined as number[] | undefined, refusal: 0, hold: false, drop: false, timeout: false,
   };
@@ -80,6 +81,10 @@ export async function fixture(t: TestContext, deployment = "simulator") {
     if (url === "/pose_previews") {
       assert.equal(body.poses[0].pose.position[0], 0.18);
       return answer({ results: [{ id: body.poses[0].id, answer: { status: "refused", reason: "unreachable", detail: "outside" } }] });
+    }
+    if (config.dropControl && (url === "/commands" || url.endsWith("/cancel"))) {
+      config.dropControl();
+      return res.destroy();
     }
     if (url === "/commands") {
       assert.equal(body.command.kind, "stop");

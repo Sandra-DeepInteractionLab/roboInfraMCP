@@ -280,6 +280,11 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
 
   async function call(name: string, args: Data, request: string, signal: AbortSignal) {
     if (!valid(name, args)) return failure("invalid_tool_or_arguments");
+    // Keep publication failures local to this call, including lost replies.
+    const peer: { warning?: string } = {};
+    function interruptPeers() {
+      if (!journal.interrupt()) peer.warning = "peer_invalidation_failed";
+    }
     try {
       if (name === "robot_status") return reply(await status());
       if (name === "list_cameras") return reply({ cameras: await cameraList() });
@@ -289,10 +294,10 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
       if (name === "stop") {
         invalidate();
         if (!(await controlTarget())) return failure("target_unverified");
-        const interrupted = journal.interrupt();
+        interruptPeers();
         const answer = await client.arm(arm, { waitForOutcome: false }).stop();
         return reply({ status: answer.status === "accepted" ? "requested" : "refused", answer,
-          ...(!interrupted && { warning: "peer_invalidation_failed" }) }, [], answer.status === "refused");
+          ...peer }, [], answer.status === "refused");
       }
       const run_id = String(args.run_id);
       const originalInstance = journal.instance(run_id);
@@ -301,11 +306,10 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
         invalidate();
         if (!(await controlTarget())) return failure("target_unverified");
         if (journal.pending() !== run_id) return failure("run_not_pending");
-        const interrupted = journal.interrupt();
-        const warning = interrupted ? {} : { warning: "peer_invalidation_failed" };
-        if (await journal.cancelUnsent(run_id)) return reply({ status: "not_submitted", run_id, ...warning });
+        interruptPeers();
+        if (await journal.cancelUnsent(run_id)) return reply({ status: "not_submitted", run_id, ...peer });
         await client.cancelJobRun(run_id);
-        return reply({ status: "requested", run_id, ...warning });
+        return reply({ status: "requested", run_id, ...peer });
       }
       if (name !== "inspect_run" && name !== "inspect_trace") return failure("unknown_tool");
       const trace = name === "inspect_trace" ? await client.inspectExecutionTrace(run_id) : undefined;
@@ -325,14 +329,17 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
       return reply({ ...evidence, ...result });
     } catch (error) {
       // Never retry the failing journal read just to format an error.
-      const details: Data = { tool: name };
+      const details: Data = { tool: name, ...peer };
       if (typeof args.run_id === "string") details.run_id = args.run_id;
       if (error instanceof Error && "code" in error && error.code === "ERR_SQLITE_ERROR") {
         return failure("journal_unavailable", details);
       }
       // Preserve the original RUA failure when pending status is unknowable.
       try { details.pending_run_id = journal.pending() ?? null; }
-      catch { details.warning = "journal_unavailable"; }
+      catch {
+        if (peer.warning) details.warnings = [peer.warning, "journal_unavailable"];
+        else details.warning = "journal_unavailable";
+      }
       return failure("rua_request_failed", details);
     }
   }
