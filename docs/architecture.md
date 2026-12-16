@@ -24,7 +24,7 @@ flowchart LR
 
 The [server and controller][architecture] share the work. The server compiles the submitted steps, reserves the arm and checks each step against live feedback. The controller drives the configured target and returns measurements. Camera snapshots travel separately. A snapshot and an arm reading can describe different instants.
 
-The optional [simulator launcher](../scripts/sim-start.py) starts the pinned stock RUA and MuJoCo fixture on dedicated loopback ports with local cameras and a temporary Unix socket directory. It puts trace and workspace state under `.local/`. The launcher leaves the simulated arm disabled until an operator enables it separately.
+The optional [simulator launcher](../scripts/sim-start.py) starts pinned RUA and MuJoCo on dedicated loopback ports with local cameras and a temporary Unix socket directory. It loads a disposable plant copy with a calibrated starting pose. The arm starts disabled, and the plant supports the pose until it receives its first powered target. MuJoCo then advances normally, including after later disablement. The scene is cube-free by default. `--with-cube` adds a free red cube, 25 mm per side and 12 g. RUA controller settings, the pinned upstream files, and the MCP interfaces are preserved. The clearance check uses offline fixture calibration and evaluator-only geometry. Cameras and encoder-derived pose remain the agent's available observations.
 
 ## Target and motion checks
 
@@ -84,7 +84,7 @@ The [SDK's model-facing job tool][execution] normally waits for completion. The 
 
 ## What the evidence establishes
 
-The [stock MuJoCo fixture][fixture] supplies simulated motion, feedback and cameras. Its [default scene][scene] has no benchmark cubes and its simulated plants do not cover every hardware fault. The [physical SO-101 setup][hardware] requires separate calibration, clearance checks, operator enablement and supervision. A completed robot command provides evidence about the arm. The client still needs observations to evaluate the effect on objects.
+The [stock MuJoCo fixture][fixture] supplies simulated motion, feedback and cameras. The [upstream scene][scene] has no cubes. With the launcher’s red cube, the agent still gets object evidence from camera pixels with the same visibility and occlusion limits as physical cameras. The launcher adds no object pose feed or grasp interface. The simulated plants do not cover every hardware fault. The [physical SO-101 setup][hardware] requires separate calibration, clearance checks, operator enablement and supervision. A completed robot command provides evidence about the arm. The client still needs observations to evaluate the effect on objects.
 
 [rua]: https://github.com/Hebbian-Robotics/rua/tree/16dd7f9dc4c574a74e7415308f77d19ddf89d397
 [architecture]: https://github.com/Hebbian-Robotics/rua/blob/16dd7f9dc4c574a74e7415308f77d19ddf89d397/docs/architecture.md

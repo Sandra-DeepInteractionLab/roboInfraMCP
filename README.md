@@ -45,9 +45,19 @@ From the MCP repository root, start the [simulator launcher](scripts/sim-start.p
 python3 scripts/sim-start.py
 ```
 
+The launcher starts a cube-free scene and leaves the arm disabled. It supports the calibrated startup pose until the plant receives its first powered target. Two default-scene startup checks settled the closed gripper's lowest collision surface about 50 mm above the floor. The current startup check covers enablement and settled clearance. The earlier motion smoke does not cover this configuration. [Startup evidence](docs/implementation-scope.md#simulator-startup-revision)
+
+Add the 25 mm, 12 g red cube for camera experiments with:
+
+```sh
+python3 scripts/sim-start.py --with-cube
+```
+
+`--empty-scene` is an alias for the current cube-free default. The cube can be observed through camera images. The launcher does not expose its simulator coordinates or add a grasp or stacking interface.
+
 ## Connect an MCP client
 
-Confirm that the endpoint belongs to the server you launched with the stock MuJoCo configuration. Read its instance ID with `curl -fsS http://127.0.0.1:18792/instance`. Put the confirmed ID and absolute configuration path in the MCP client's environment, using this fixture setup. After a RUA restart, verify the launch configuration and instance ID again.
+Confirm that the endpoint belongs to the simulator server you launched with the pinned RUA configuration. Read its instance ID with `curl -fsS http://127.0.0.1:18792/instance`. Put the confirmed ID and absolute configuration path in the MCP client's environment, using this fixture setup. After a RUA restart, verify the launch configuration and instance ID again.
 
 ```sh
 export RUA_API_URL='http://127.0.0.1:18792'
@@ -82,7 +92,7 @@ Download the Apple Silicon CLI archive `rua-macos-arm64.tar.gz` and its matching
 )
 ```
 
-**Simulator only.** Confirm that port 18792 belongs to the stock MuJoCo server you started and that its `/instance` ID matches `RUA_INSTANCE_ID`. From the MCP checkout, enable the simulated arm outside MCP, then run the [motion smoke script](scripts/sim-smoke.ts) with the fixture environment above.
+**Historical simulator smoke.** The recorded smoke runs used the stock starting pose. To reproduce that baseline, use the tested launcher revision from the [smoke evidence](docs/implementation-scope.md#simulator-smoke-evidence). Confirm that port 18792 belongs to that server and that its `/instance` ID matches `RUA_INSTANCE_ID`. From the MCP checkout, enable the simulated arm outside MCP, then run the [motion smoke script](scripts/sim-smoke.ts) with the fixture environment above.
 
 ```sh
 .local/bin/rua --server http://127.0.0.1:18792 enable arm

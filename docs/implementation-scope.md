@@ -6,10 +6,10 @@ The user requested a cube-free scene on 16 December 2026, then a settled clearan
 
 | ID | Requirement and check | Evidence |
 | --- | --- | --- |
-| S1 | Start without the cube. On repeated enables the closed gripper's lowest collision surface should settle 50 mm above the floor with shoulder lift near −40°. | Pending |
-| S2 | Check the 50 mm raise, 50% opening and combined command through the existing controller. The startup pose must not lock any joint during execution. | Pending |
+| S1 | Start without the cube. On repeated enables the closed gripper's lowest collision surface should settle 50 mm above the floor with shoulder lift near −40°. | Two independent default-scene starts passed. After 1.5 s in holding, the test-only geometry observer measured 50.037 and 50.035 mm, shoulder angles −40.005° and −40.004°, and zero contacts. |
+| S2 | Check the 50 mm raise, 50% opening and combined command through the existing controller. The startup pose must not lock any joint during execution. | Deferred. These motion commands were not run at the 50 mm startup clearance. |
 
-Extend the pinned fixture launcher. Calibrate the simulator's initial configuration for gravity and support it only until first power. Use geometry only for offline setup verification. The agent continues to receive camera, encoder and controller evidence. Keep the SDK and controller settings unchanged. Hardware behavior is unverified.
+Extend the pinned fixture launcher. Calibrate the simulator's initial configuration for gravity and support it only until first power. The independent observer computed clearance from the posed gripper collision geometry and floor plane after each simulated step. A physical setup check could measure that clearance against a calibrated floor. These geometry and contact readings were evaluation-only. The agent continues to receive camera, encoder and controller evidence. Keep the SDK and controller settings unchanged. Hardware behavior is unverified.
 
 **Status** · Branch `observation` adds read-only telemetry. See the [telemetry acceptance checks](#telemetry-acceptance). Offline regression tests, MuJoCo smoke, and focused independent QA passed at `5553ab7`. Earlier independent QA verified the exclusive-lock response at `3b5016a` and 11 cases at `fc8cd84`. Operator-supervised physical SO-101 acceptance remains pending.
 
@@ -70,6 +70,10 @@ Independent QA confirmed all 11 fixes at `fc8cd84`. With a 1,400 ms writer lock,
 At `3b5016a`, independent QA passed typecheck, six focused tests, and separate stdio probes. Two clients returned `journal_unavailable` with the correct run IDs in 12–14 ms under an exclusive lock. No cancellation reached RUA during the lock, and target-verified stop remained available. After unlock, one cancellation per run reached RUA and each run stayed pending until terminal inspection. The writer-lock and 2,450 ms recovery regressions passed again.
 
 At `5553ab7`, independent QA passed typecheck, 10 targeted tests, and eight lost-reply probes on Node.js 22.22.2. Warning and ID preservation, isolation between calls, and profile and inspection parity held. A truncated `stop` response caused a second `/commands` POST with the same operation ID in the scripted fixture. The [pinned SDK and server behavior](architecture.md#handling-pending-runs) explain the retry and deduplication. The probe did not establish duplicate controller execution.
+
+### Simulator launch options
+
+The current startup checks use the cube-free default. Use `--with-cube` for the optional camera scene. The previous launcher at `058b8f3` added the cube by default and passed typecheck and all 43 offline tests. The historical motion smoke below predates the calibrated 50 mm startup pose.
 
 ### Simulator smoke evidence
 
