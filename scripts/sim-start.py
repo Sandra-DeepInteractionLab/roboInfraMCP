@@ -1,11 +1,14 @@
 """Run the pinned single-arm RUA and MuJoCo fixture locally, without enabling it."""
 
+import argparse
 import os
+import shutil
 import signal
 import socket
 import subprocess
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 LOCAL = Path(__file__).resolve().parents[1] / ".local"
@@ -44,7 +47,30 @@ def preflight():
                 raise SystemExit(f"Cannot reserve {HOST}:{port}: {error}") from error
 
 
-def launch(work):
+def plant_command(work, empty_scene):
+    fixture = FIXTURE
+    if not empty_scene:
+        # The pinned settings module resolves environment.xml beside itself.
+        # Give only the plant a disposable copy, leaving upstream untouched.
+        fixture = work / "scene"
+        fixture.mkdir()
+        for name in ("run.py", "settings.py"):
+            shutil.copyfile(FIXTURE / name, fixture / name)
+        scene = ET.parse(FIXTURE / "environment.xml")
+        world = scene.find("worldbody")
+        if world is None:
+            raise SystemExit("Missing worldbody in MuJoCo fixture")
+        block = ET.SubElement(world, "body", name="red_block", pos="0.220 0.0 0.01255")
+        ET.SubElement(block, "freejoint", name="red_free")
+        ET.SubElement(block, "geom", type="box", size="0.0125 0.0125 0.0125",
+                      mass="0.012", friction="1.15 0.005 0.0001",
+                      rgba="0.95 0.02 0.015 1", condim="4")
+        scene.write(fixture / "environment.xml")
+    return [PYTHON, "-B", fixture / "run.py", "--socket-directory", work]
+
+
+def launch(work, empty_scene=False):
+    plant = plant_command(work, empty_scene)
     env = {
         "PATH": os.defpath, "HOME": str(work),
         "RUA_WORKSPACE_DATABASE": str(LOCAL / "workspaces.sqlite3"),
@@ -70,8 +96,8 @@ def launch(work):
                     raise SystemExit("Timed out waiting for the RUA simulator socket")
                 if (work / "arm.plant.sock").is_socket() and (work / ".simulator-arms.json").is_file():
                     children.append(subprocess.Popen(
-                        [PYTHON, "run.py", "--socket-directory", work],
-                        cwd=FIXTURE, env=env, start_new_session=True,
+                        plant, cwd=FIXTURE, env={**env, "PYTHONPATH": str(FIXTURE)},
+                        start_new_session=True,
                     ))
                     print("Starting MuJoCo. Press Ctrl-C to stop both processes.", flush=True)
             time.sleep(0.1)
@@ -88,11 +114,15 @@ def launch(work):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--empty-scene", action="store_true",
+                        help="Use the stock scene without the red cube.")
+    args = parser.parse_args()
     preflight()
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
         # macOS temp directory names can exceed the Unix socket path limit.
         with tempfile.TemporaryDirectory(prefix="rua-sim.", dir="/tmp") as directory:
-            launch(Path(directory))
+            launch(Path(directory), args.empty_scene)
     except KeyboardInterrupt:
         pass
