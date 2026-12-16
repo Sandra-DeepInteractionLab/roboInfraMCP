@@ -25,7 +25,7 @@ test("stdio tools, observations, preview and SDK job admission, cancellation and
   assert.deepEqual(client.getServerVersion(), { name: "robo-infra-mcp", version: metadata.version });
   const catalog = (await client.listTools()).tools;
   assert.deepEqual(catalog.map(tool => tool.name).sort(), ["cancel_run", "inspect_run", "inspect_trace", "list_cameras",
-    "observe_robot", "preview_pose", "robot_status", "run_job", "stop"]);
+    "observe_robot", "preview_pose", "read_telemetry", "robot_status", "run_job", "stop"]);
   assert.equal((await call("robot_status")).data.ready, true);
   assert.deepEqual((await call("list_cameras")).data.cameras, [{ name: "wrist", available: true }]);
   const snapshot = await call("observe_robot");

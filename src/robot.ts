@@ -137,14 +137,68 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
     const blockers = readiness(current, live);
     if (!target.matches(current)) blockers.push("target_unverified");
     if (cameras.some(name => !available.some(c => c.name === name && c.available))) blockers.push("camera_unavailable");
+    return statusFields(target.id, current, live, blockers);
+  }
+
+  function statusFields(instanceId: string, current: RobotState, live: ArmState | undefined, blockers: string[]) {
     const pending = journal.pending();
     if (pending) blockers.push("inspect_pending_run");
     return {
-      instance_id: target.id, profile: current.robot, controller, arm, mode: live?.mode,
+      instance_id: instanceId, profile: current.robot, controller, arm, mode: live?.mode,
       configured_deployment: config.deployment, ready: !blockers.length, blockers,
       revision: live?.revision, sampled_unix_nano: live?.sampled_unix_nano,
       last_command_id: live?.last_command?.command_id, pending_run_id: pending ?? null,
     };
+  }
+
+  function capture(signal: AbortSignal) {
+    return client.captureObservation({
+      arms: [arm], required_cameras: [...cameras], optional_cameras: [],
+    }, signal);
+  }
+
+  // Read only. Unlike observe(), this must never supersede a submission ID,
+  // even when validation fails or a stop overlaps the capture.
+  async function telemetry(signal: AbortSignal) {
+    if (cameras.length !== 2) return failure("two_cameras_required");
+    const token = journal.generation();
+    const target = await identity();
+    const captured = await capture(signal);
+    if (captured.status !== "observation_captured") return failure("telemetry_unavailable");
+    const { state: current, cameras: views } = captured;
+    const live = selected(current);
+    if (!target.matches(current) || current.arms.length !== 1 || !live) return failure("target_unverified");
+    if (Object.keys(views).length !== cameras.length ||
+        !cameras.every(name => Object.hasOwn(views, name))) return failure("camera_unavailable");
+    const images = cameras.map(name => views[name].jpeg_base64);
+    if (!(await Promise.all(images.map(validJpeg))).every(Boolean)) return failure("invalid_camera_image");
+
+    const blockers = readiness(current, live);
+    if (blockers.includes("feedback_unavailable_or_stale")) return failure("feedback_unavailable_or_stale");
+    const records = cameras.map((name, image_index) => {
+      const frame = views[name];
+      return { name, image_index, captured_at_unix_ns: frame.captured_at_unix_ns ?? null,
+        retrieved_between_unix_seconds: frame.retrieved_between_unix_seconds,
+        freshness_source: frameEvidence(frame, config.deployment === "simulator") };
+    });
+    if (records.some(r => !r.freshness_source || r.retrieved_between_unix_seconds.length !== 2 ||
+        r.retrieved_between_unix_seconds[0] > r.retrieved_between_unix_seconds[1])) {
+      return failure("camera_unavailable_or_stale");
+    }
+    if (signal.aborted || token !== journal.generation()) return failure("telemetry_interrupted");
+    const { mode, revision, sampled_unix_nano, measured_joints, gripper_opening, tool, last_command } = live;
+    if (tool && (tool.position.length !== 3 || tool.quaternion.length !== 4 ||
+        Math.abs(Math.hypot(...tool.quaternion) - 1) >= 1e-4)) return failure("invalid_tool_pose");
+    // Only measured feedback and its forward kinematics. Temperature has
+    // no mapped hardware reading in the current SDK.
+    const sample = { arm, mode, revision, sampled_unix_nano, measured_joints,
+      gripper_opening: gripper_opening != null && gripper_opening >= 0 && gripper_opening <= 1 ? gripper_opening : null,
+      gripper_motor_temperature_c: null,
+      tool: tool ? { position: tool.position, quaternion: tool.quaternion } : null,
+      last_command: last_command ? { command_id: last_command.command_id } : null };
+    return reply({ source: "telemetry", units, cameras: records,
+      status: { ...statusFields(target.id, current, live, blockers), last_command_id: last_command?.command_id ?? null },
+      state: { robot: current.robot, joint_names: current.joint_names, arms: [sample] } }, images);
   }
 
   async function observe(args: Data, signal: AbortSignal) {
@@ -168,9 +222,7 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
     invalidate();
     const start = generation;
     const target = await identity();
-    const captured = await client.captureObservation({
-      arms: [arm], required_cameras: [...cameras], optional_cameras: [],
-    }, signal);
+    const captured = await capture(signal);
     if (captured.status !== "observation_captured") return failure(captured.status, { detail: captured });
     for (const image of Object.values(captured.cameras)) {
       if (!await validJpeg(image.jpeg_base64)) return failure("invalid_camera_image");
@@ -288,6 +340,7 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
     try {
       if (name === "robot_status") return reply(await status());
       if (name === "list_cameras") return reply({ cameras: await cameraList() });
+      if (name === "read_telemetry") return await telemetry(signal);
       if (name === "observe_robot") return await observe(args, signal);
       if (name === "preview_pose") return await preview(args, request, signal);
       if (name === "run_job") return await submit(args, request, signal);

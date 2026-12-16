@@ -28,7 +28,7 @@ export async function fixture(t: TestContext, deployment = "simulator") {
     segment: null, tool: null, interlocks: [],
   };
   const config = {
-    arm, jpeg, jointNames: ["a","b","c","d","e"], instance: crypto.randomUUID(), profile: "test-profile", live: true, camera: true, redirect: false,
+    arm, jpeg, overview: false, jointNames: ["a","b","c","d","e"], instance: crypto.randomUUID(), profile: "test-profile", live: true, camera: true, redirect: false,
     dropControl: undefined as (() => void) | undefined,
     instancesUntilPause: 0, truncate: false, expired: false, traceInstance: "", traceArm: "", traceRunId: "",
     controller: "main", staleCamera: false, nullCapture: false, bounds: undefined as number[] | undefined, refusal: 0, hold: false, drop: false, timeout: false,
@@ -69,12 +69,15 @@ export async function fixture(t: TestContext, deployment = "simulator") {
       }
       return answer(state());
     }
-    if (url === "/cameras") return answer([{ name: "wrist", available: config.camera }]);
+    if (url === "/cameras") return answer([{ name: "wrist", available: config.camera },
+      ...(config.overview ? [{ name: "overview", available: true }] : [])]);
     if (url === "/observations") {
       if (!config.camera) return answer({ status: "observation_required_camera_unavailable", camera: "wrist" });
       return answer({
         state: state(), status: "observation_captured", missing_optional_cameras: [],
-        cameras: { wrist: { jpeg_base64: config.jpeg, captured_at_unix_ns: config.nullCapture ? null : config.staleCamera ? "1" : timestamp(),
+        cameras: { ...(config.overview ? { overview: { jpeg_base64: jpeg, captured_at_unix_ns: config.nullCapture ? null : timestamp(),
+          retrieved_between_unix_seconds: [Date.now()/1000 - 0.1, Date.now()/1000] } } : {}),
+          wrist: { jpeg_base64: config.jpeg, captured_at_unix_ns: config.nullCapture ? null : config.staleCamera ? "1" : timestamp(),
           retrieved_between_unix_seconds: config.bounds ?? [Date.now()/1000 - 0.1, Date.now()/1000] } },
       });
     }

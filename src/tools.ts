@@ -12,6 +12,8 @@ function helper(name: string, description: string, run = false): Tool {
 
 export const tools: Tool[] = [
   helper("robot_status", "Read the configured target, motion blockers and pending run ID."),
+  { ...helper("read_telemetry", "Read current arm feedback and both configured views without changing job authorization."),
+    annotations: { readOnlyHint: true } },
   helper("list_cameras", "List local RUA cameras and their availability."),
   ...createRobotToolCatalog().tools.map(({ name, description, parameters }): Tool => {
     const inputSchema = parameters as Tool["inputSchema"];
