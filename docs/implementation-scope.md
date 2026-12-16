@@ -1,5 +1,16 @@
 # v0.1 Implementation scope
 
+## Simulator startup revision
+
+The user requested a cube-free scene on 16 December 2026, then a settled clearance of 50 mm in place of the experimental 10 mm. The previous launcher at `058b8f3` added a red cube and inherited the unpowered rest pose.
+
+| ID | Requirement and check | Evidence |
+| --- | --- | --- |
+| S1 | Start without the cube. On repeated enables the closed gripper's lowest collision surface should settle 50 mm above the floor with shoulder lift near −40°. | Pending |
+| S2 | Check the 50 mm raise, 50% opening and combined command through the existing controller. The startup pose must not lock any joint during execution. | Pending |
+
+Extend the pinned fixture launcher. Calibrate the simulator's initial configuration for gravity and support it only until first power. Use geometry only for offline setup verification. The agent continues to receive camera, encoder and controller evidence. Keep the SDK and controller settings unchanged. Hardware behavior is unverified.
+
 **Status** · Branch `observation` adds read-only telemetry. See the [telemetry acceptance checks](#telemetry-acceptance). Offline regression tests, MuJoCo smoke, and focused independent QA passed at `5553ab7`. Earlier independent QA verified the exclusive-lock response at `3b5016a` and 11 cases at `fc8cd84`. Operator-supervised physical SO-101 acceptance remains pending.
 
 ## Goal and planned work
