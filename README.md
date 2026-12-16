@@ -60,7 +60,7 @@ export RUA_SERVER_CONFIG="$PWD/.local/rua/examples/mujoco_sim/server.json"
 export RUA_CAMERAS='sim_overview,sim_wrist'
 ```
 
-Launch `node src/index.ts` from the MCP checkout as the client's stdio subprocess, or give the client the absolute path to `src/index.ts`. The client can call `robot_status`, `list_cameras`, and `observe_robot` before any motion. RUA's `/state` does not expose the deployment mode. The server pairs the operator's launch configuration with the pinned RUA instance and checks the configured controller and arm. See [runtime architecture](docs/architecture.md) for the remaining readiness checks.
+Launch `node src/index.ts` from the MCP checkout as the client's stdio subprocess, or give the client the absolute path to `src/index.ts`. The client can call `robot_status`, `list_cameras`, and `observe_robot` before any motion. With two configured cameras, call `read_telemetry` with empty arguments to read arm feedback and both current JPEGs. Telemetry is pull-based and leaves the single-use job authorization managed by `observe_robot` and `run_job`. See the [telemetry contract](docs/architecture.md#read-only-telemetry). RUA's `/state` does not expose the deployment mode. The server pairs the operator's launch configuration with the pinned RUA instance and checks the configured controller and arm. See [runtime architecture](docs/architecture.md) for the remaining readiness checks.
 
 Use the same state directory for MCP processes targeting the same arm. The default is `.local/mcp/`. If you set `RUA_STATE_DIR`, use the same absolute path across those processes so they can coordinate pending runs and interruptions.
 

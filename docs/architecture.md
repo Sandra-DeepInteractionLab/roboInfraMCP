@@ -33,6 +33,20 @@ The optional [simulator launcher](../scripts/sim-start.py) starts the pinned sto
 - **Observation.** `observe_robot` returns structured state and camera metadata with indexed JPEG content. The [evidence checks](../src/evidence.ts) require canonical base64, a JPEG with scan data, and a successful asynchronous decode within byte and pixel limits. Invalid frames produce a tool error and no observation ID. Arm feedback and required camera evidence must be no more than 1.5 seconds old when the current observation is evaluated. Stock MuJoCo frames can omit a capture timestamp. For a verified simulator only, a recent, ordered retrieval interval can establish freshness and is labeled `simulator_retrieval`. Hardware camera evidence requires a fresh capture timestamp.
 - **Preview and submit.** `preview_pose` retains the SDK's unit conversions and returns the underlying projection with the original request. A usable current observation supplies a single-use ID tied to its instance, arm revision, and latest command. It expires after 30 seconds or can be superseded by a new observation or interruption. Historical frames do not issue an ID. `run_job` checks readiness and requires a matching ID, instance, revision, and command. The SDK supplies motion arguments and camera requirements to RUA. MCP returns the operation and run IDs on admission.
 
+## Read-only telemetry
+
+`read_telemetry({})` accepts a request for one sample from the configured arm and exactly two configured cameras. Tool discovery marks it read-only. The adapter shares SDK capture, target verification, freshness checks, and JPEG validation with the observation path. The caller sets its own polling cadence. A successful reply has `source: "telemetry"`, `status`, `units`, `state`, and indexed JPEGs in configured camera order. Include each camera's timing when using the sample. A combined request does not establish simultaneous capture.
+
+| Reply field | Physical source and limits |
+| --- | --- |
+| `state.arms[0].measured_joints` and `sampled_unix_nano` | Five named joint measurements in radians and the controller's sample timestamp. A stale or incomplete sample fails the request. |
+| `tool.position` and `tool.quaternion` | Forward kinematics from measured joints and calibrated arm geometry. Position is in metres and rotation is XYZW in the RUA world frame. Missing pose is reported as `null`. An invalid pose fails the request. |
+| `gripper_opening` and `gripper_motor_temperature_c` | Calibrated jaw feedback gives an opening fraction. Missing or out-of-range opening is `null`. Temperature is `null` because the current SDK has no mapped motor-temperature reading. |
+| `status` | Target identity, mode, revision and last command come from configured target checks and controller feedback. The journal supplies pending run status. Valid evidence can return while disabled or moving with `ready: false`. |
+| `cameras` and JPEG content | The two configured views represent camera pixels. Hardware requires fresh capture timestamps. Verified MuJoCo can use each view's own ordered retrieval interval when capture time is absent. Missing, stale, or invalid views fail the request. |
+
+The telemetry response contains no observation ID. A read consumes and issues no job authorization, including if capture fails. The adapter checks whether an interruption crossed the read and rejects affected evidence. Use current `observe_robot` for single-use job authorization. The telemetry projection excludes data outside the selected physical-equivalent fields. A successful sample supports observation only. Hardware timing, calibration, and motion outcomes require separate evidence.
+
 ## Handling pending runs
 
 The [SQLite journal](../src/journal.ts) records the request, instance and operation ID before submission. RUA uses the same ID for the run. The [transport policy](../src/config.ts) permits one job POST per reserved ID. It checks the pinned instance, request liveness, observation expiry, interruption state, and the freshness of preflight joint feedback. After SQLite claims dispatch, the adapter rechecks eligibility before sending. If any check fails, the original request withdraws its unsent claim. A partial response cannot make the SDK send a second POST under the same permit.
@@ -57,6 +71,7 @@ The [MCP catalog](../src/tools.ts) extends the [SDK's default tool catalog][cata
 | --- | --- | --- |
 | `robot_status` | [`listArms`][client] and `/instance`, `/state`, and `/cameras` | Return the configured target, current mode, readiness blockers and pending run ID. |
 | `list_cameras` | [`/cameras`][cameras] | List cameras and their reported availability. A listing does not establish frame freshness. |
+| `read_telemetry` | [`captureObservation`][client] | Read current arm feedback, controller status, and exactly two configured views without changing job authorization. |
 | `observe_robot` | [`captureObservation` or `getJobCameraHistory`][client] | Read current state and selected camera views or retrieve retained images from the last local job. |
 | `preview_pose` | [`preview_pose`][catalog] with [`previewPoses`][client] | Evaluate a candidate pose without moving or reserving the arm. |
 | `run_job` | [`run_job`][execution] with [`startJobExecution`][client] | Submit ordered pose, joint or gripper actions. Return IDs at admission. Earlier steps can execute before a later step stops. |

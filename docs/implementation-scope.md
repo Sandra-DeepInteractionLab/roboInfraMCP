@@ -1,6 +1,6 @@
 # v0.1 Implementation scope
 
-**Status** · Offline regression tests, MuJoCo smoke, and focused independent QA passed at `5553ab7`. Earlier independent QA verified the exclusive-lock response at `3b5016a` and 11 cases at `fc8cd84`. Operator-supervised physical SO-101 acceptance remains pending.
+**Status** · Branch `observation` adds read-only telemetry. See the [telemetry acceptance checks](#telemetry-acceptance). Offline regression tests, MuJoCo smoke, and focused independent QA passed at `5553ab7`. Earlier independent QA verified the exclusive-lock response at `3b5016a` and 11 cases at `fc8cd84`. Operator-supervised physical SO-101 acceptance remains pending.
 
 ## Goal and planned work
 
@@ -13,6 +13,19 @@ Give an MCP client a dependable path to observe one configured RUA target, previ
 - Service `stop` while a job or its result is pending. Distinguish a cancellation or stop request from a confirmed terminal outcome.
 
 Use the [architecture](architecture.md) and [primitive inventory](primitives.md) for current behavior. Cube stacking is a separate harness benchmark and is described under [future ideas](proposed-future-change.md).
+
+## Telemetry acceptance
+
+Use `read_telemetry({})` for continuous sampling through the local MCP interface. Reuse the existing RUA SDK capture, target binding, joint and image checks, and status projection. Keep polling and admission policy in the caller. Use the [telemetry contract](architecture.md#read-only-telemetry) for field units and physical equivalents.
+
+- Verify both configured JPEGs and their independent timing, measured arm and tool pose, readiness, and unknown opening and temperature behavior.
+- Exercise failed capture, stale or invalid evidence, target mismatch, and interruption. Confirm malformed or unavailable results do not authorize dispatch. Hold allowed evidence fixed while varying hidden inputs and compare the telemetry result.
+- Check that telemetry leaves authorization IDs and run state intact across success and failure. Retest the existing observation, submit, and interruption paths.
+- Measure combined reads and control responsiveness on the pinned MuJoCo fixture. Hardware telemetry and calibration require separate verification.
+
+At `31b5049`, the builder passed typecheck and 42 offline tests, including four [scripted stdio telemetry cases](../test/telemetry.test.ts). These cases cover configured views, physical-equivalent field projection, failed reads, preservation of a single-use authorization, and delivery of stop during an outstanding telemetry call.
+
+An integration probe at `31b5049` used the pinned SO-101 MuJoCo fixture in holding mode and called `read_telemetry` over MCP stdio for 20 seconds. At a 100 ms target cadence and one outstanding read, the client received 199 distinct samples over 200 ticks, skipped one tick, and received no errors. Telemetry latency was 47.36 ms median, 68.08 ms p95, and 112.47 ms maximum. The probe also called `robot_status` concurrently on 40 ticks. Status latency was 4.73 ms p95 and 59.42 ms maximum. The simulated arm was disabled afterward. The probe issued no jobs and did not run Qwen.
 
 ## Acceptance and evidence
 
