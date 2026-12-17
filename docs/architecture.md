@@ -6,7 +6,7 @@ This checkout runs a local stdio MCP server. The [acceptance record](implementat
 
 ## Runtime path
 
-[Entry point](../src/index.ts) reads the operator's [configuration](../src/config.ts) and opens a shared RUA SDK tool session for the configured local endpoint, arm and cameras. The [target adapter](../src/robot.ts) exposes the session's four tools through MCP stdio. The handshake version comes from [package.json](../package.json). The [MCP catalog](../src/tools.ts) also serves six separate helpers.
+[Entry point](../src/index.ts) reads the operator's [configuration](../src/config.ts) and opens a shared RUA SDK tool session for the configured local endpoint, arm and cameras. The [target adapter](../src/robot.ts) exposes the session's four tools through MCP stdio. The handshake version comes from [package.json](../package.json). The [MCP catalog](../src/tools.ts) also serves five separate helpers.
 
 ~~~mermaid
 flowchart LR
@@ -31,7 +31,7 @@ The optional [simulator launcher](../scripts/sim-start.py) starts pinned RUA and
 
 The operator selects one loopback endpoint, arm and camera list. The native SDK handles request deadlines, retries, admission, execution waiting, interruption and history. The four native tools use SDK input schemas and descriptions directly. MCP translates SDK text and named camera images to content blocks, preserves the SDK error flag and carries SDK data and execution flags in result metadata. Native results have no `structuredContent` envelope.
 
-`robot_status` and `read_telemetry` apply helper-specific checks. They compare the launch configuration, reported instance and profile, and controller ownership of the configured arm. They report readiness blockers from measured feedback, controller state and configured cameras. The compatibility field `pending_run_id` is always `null`. RUA handles native motion admission. The operator handles hardware enablement outside MCP.
+`robot_status` calls `getArmState` once and returns the configured arm’s `arm`, `mode`, `revision` and `fault`. The separate `read_telemetry` helper compares the launch configuration, reported instance and profile, and controller ownership of the configured arm. Its readiness status still includes the compatibility field `pending_run_id`, which is always `null`. RUA handles native motion admission. The operator handles hardware enablement outside MCP.
 
 ## Read-only telemetry
 
@@ -49,13 +49,17 @@ Arm feedback and required views must be no more than 1.5 seconds old. The [evide
 
 ## Handling pending runs
 
-`run_job` waits through the native RUA SDK. RUA owns admission and run state. To recover a known run, pass its ID to `inspect_run` or `inspect_trace`. Use `cancel_run` to request cancellation by ID. An interrupted connection can leave work running in RUA. Confirm its outcome before sending another job. The SDK session maintains its own observation history. MCP has no independent run journal.
+`run_job` waits through the native RUA SDK. RUA owns admission and run state. To recover a known run, pass its ID to `inspect_run` or `inspect_trace`. An interrupted connection can leave work running in RUA. Confirm its outcome before sending another job. The SDK session maintains its own observation history. MCP has no independent run journal.
 
-Inspection helpers retain their outcome and resolution fields. An authority stop can be resolved when the run records and fresh measured holding feedback agree on the stopped command.
+`inspect_run` returns the raw `{run}` from RUA for the configured arm. `inspect_trace` retains its existing outcome and resolution fields. The trace helper can resolve an authority stop when run records and fresh measured holding feedback agree on the stopped command.
+
+## Operator stop
+
+An operator must be able to invoke native `stop` from an independent MCP client while the sequential model loop waits for `run_job`. Await the tool result and use fresh controller feedback to confirm the arm stopped before starting another job. Leaving the model loop or disconnecting the client can leave RUA executing accepted work. An operator UI is outside the current implementation.
 
 ## MCP tools and their RUA operations
 
-The [MCP catalog](../src/tools.ts) serves the [SDK's four default model tools][catalog] and six helper tools through the [target adapter](../src/robot.ts).
+The [MCP catalog](../src/tools.ts) serves the [SDK's four default model tools][catalog] and five helper tools through the [target adapter](../src/robot.ts).
 
 | MCP tool | RUA operation | What a caller learns or requests |
 | --- | --- | --- |
@@ -63,12 +67,11 @@ The [MCP catalog](../src/tools.ts) serves the [SDK's four default model tools][c
 | `preview_pose` | [Native SDK tool][execution] | Evaluate a candidate pose without moving or reserving the arm. |
 | `run_job` | [Native SDK tool][execution] | Submit ordered pose, joint or gripper actions and wait for the SDK's execution result. |
 | `stop` | [Native SDK tool][execution] | Ask RUA to stop arm motion. |
-| `robot_status` | [Direct APIs][client] | Read the helper's target checks and readiness blockers. |
+| `robot_status` | [`getArmState`][client] | Read the selected arm, mode, revision and fault. |
 | `list_cameras` | [Camera list][cameras] | List cameras and their reported availability. A listing does not establish frame freshness. |
 | `read_telemetry` | [`captureObservation`][client] | Read measured arm feedback and exactly two configured views. |
-| `inspect_run` | [`inspectRun`][client] | Read a known RUA run and its per-step outcomes. |
+| `inspect_run` | [`inspectRun`][client] | Read the raw record for a known run on the configured arm. |
 | `inspect_trace` | [`inspectExecutionTrace`][client] | Retrieve RUA's durable trace for a known run. |
-| `cancel_run` | [`cancelJobRun`][client] | Request cancellation of a known run. Inspect its result to confirm the outcome. |
 
 RUA's [control model][control] distinguishes refusal, partial execution, completion and uncertainty. Earlier steps can execute before a later step stops. Verify the physical result with fresh feedback. Model-facing motion arguments use millimetres and degrees. SDK sensor records use metres and radians in the RUA world frame.
 

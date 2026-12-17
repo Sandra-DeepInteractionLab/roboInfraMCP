@@ -4,7 +4,7 @@
 
 ## Current behavior
 
-MCP publishes ten tools. The four in [RUA’s default catalog][catalog] use one shared [SDK session](../src/robot.ts) with the configured local URL, arm and cameras. The SDK supplies the schemas, descriptions, validation, execution and result text. [MCP serialization](../src/tools.ts) preserves that text and error flag, encodes image bytes and passes the SDK data and flags in metadata. No local motion journal, custom network retry policy, readiness gate, revision injection or response classification runs on this path.
+MCP publishes nine tools. The four in [RUA’s default catalog][catalog] use one shared [SDK session](../src/robot.ts) with the configured local URL, arm and cameras. The SDK supplies the schemas, descriptions, validation, execution and result text. [MCP serialization](../src/tools.ts) preserves that text and error flag, encodes image bytes and passes the SDK data and flags in metadata. No local motion journal, custom network retry policy, readiness gate, revision injection or response classification runs on this path.
 
 | RUA tool | What the caller gets |
 | --- | --- |
@@ -13,26 +13,25 @@ MCP publishes ten tools. The four in [RUA’s default catalog][catalog] use one 
 | `run_job` | RUA executes the supplied steps and waits for the job outcome. A completed motion can still end at an adjusted target. |
 | `stop` | RUA’s arm stop with its default wait and native response. No run ID is required. |
 
-## Six additional MCP tools for review
+## Five MCP helpers
 
-All six remain available. Each uses a RUA API but has a separate MCP definition. The table describes current behavior and the decision each helper raises. No new capabilities are proposed as requirements.
+Each uses a RUA API but has a separate MCP definition. The table describes current behavior and the decision each helper raises. No new capabilities are proposed as requirements.
 
 | Helper | What RUA provides | What MCP adds | Decision for review |
 | --- | --- | --- | --- |
-| `robot_status` | Instance, arm ownership, state and camera availability | Combines reads into a readiness verdict and blockers. Checks launch configuration, profile, controller, holding mode, faults, interlocks, five measured joints and sample age. | Useful for diagnostics. The verdict does not gate native commands. |
+| `robot_status` | One arm state read | Returns only `arm`, `mode`, `revision` and `fault`. | Basic status without a readiness verdict. |
 | `list_cameras` | Camera names and availability from `/cameras` | A no-argument tool returning the list. No pixels or freshness verdict. | Useful if the camera setup varies. Fixed camera clients may already know the names. |
 | `read_telemetry` | One SDK observation capture | Requires exactly two configured views. Validates target, 1.5-second freshness and JPEGs. Returns selected feedback, pose, opening, timing and images. Missing temperature stays null. | Useful for continuous sensing. The client sets the cadence. Evaluate whether the two-camera restriction is necessary. |
-| `inspect_run` | Run status and step records by ID | Checks arm and run identity. Adds `outcome` and `resolved`. Can reconcile an uncertain authority stop against newer measured holding feedback. | Useful for recovery. Decide whether to keep the extra interpretation of uncertain stops. |
-| `inspect_trace` | Durable submission, rejection and execution records | Checks ID, configured instance and arm. Distinguishes rejection from incomplete history. Uses the same run interpretation when a run exists. | Useful for debugging and recovery after a missing live record. Consider operator-only access. |
-| `cancel_run` | Cancellation by run ID | Confirms target, arm and nonterminal run. Returns a request receipt. Inspect the outcome to confirm cancellation. | Useful for a specific job when the caller knows its ID. Native `stop` targets the arm. |
+| `inspect_run` | Run status and step records by ID | Checks run and arm identity and returns only `{ run }`. | Read the native phase and step records directly. |
+| `inspect_trace` | Durable submission, rejection and execution records | Checks ID, configured instance and arm. Distinguishes rejection from incomplete history. Retains outcome classification and reconciliation of uncertain stops. | Useful for debugging and recovery after a missing live record. Consider operator-only access. |
 
-**Active ID limitation.** The removed SQLite journal supplied the old pending ID. `pending_run_id` in status and telemetry now stays null, even during motion. The three ID-based helpers use RUA records and no longer require a local journal entry. The [smoke test](../scripts/sim-smoke.ts) locates its own active job through SDK history using a unique purpose. This lookup is test-only. There is no equivalent discovery tool in this MCP catalog.
+**Operator stop.** N4 removes `cancel_run`. Operators need independent access to native `stop` while `run_job` waits. The [smoke test](../scripts/sim-smoke.ts) uses a second MCP client to stop the moving arm without a run ID and checks the final outcome and fresh feedback. Telemetry still reports `pending_run_id` as null.
 
 **Evidence boundary.** The model can use camera pixels, measured joint and gripper feedback, forward kinematics and controller records. No hidden cube position, contact flag or evaluator verdict is supplied by the adapter. A successful job alone cannot verify grasp or placement. [Verification record](implementation-scope.md#verification)
 
 ## Historical baseline
 
-The sections below describe the original comparison at MCP `8169fac` against `hebbian-rua@0.2.3` and [RUA 16dd7f9](https://github.com/Hebbian-Robotics/rua/tree/16dd7f9dc4c574a74e7415308f77d19ddf89d397). N3 supersedes the older custom policies for the four SDK tools. For the exact archived files, use `git show 8169fac:src/robot.ts` or the corresponding source path.
+The sections below describe the original comparison at MCP `8169fac` against `hebbian-rua@0.2.3` and [RUA 16dd7f9](https://github.com/Hebbian-Robotics/rua/tree/16dd7f9dc4c574a74e7415308f77d19ddf89d397). N3 supersedes the older custom policies for the four SDK tools. N4 supersedes the earlier status, inspection and cancellation behavior. For the exact archived files, use `git show 8169fac:src/robot.ts` or the corresponding source path.
 
 **After N1 at `81f0b7e`**, all four model input schemas match. A new MCP process can submit from preflight without a previous observation. An eligible explicit observation pins the arm revision and last command. A blocked or failed current read or a local interruption requires a new eligible observation. This binding is local policy. RUA checks the submitted expected revision. The removal also means that an unchanged arm revision can outlive the camera evidence used to plan a move. A revision cannot establish that objects in the scene stayed put. See [verification](implementation-scope.md#verification).
 

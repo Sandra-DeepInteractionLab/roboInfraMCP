@@ -21,7 +21,7 @@ RobHarness owns the MCP client. The server never calls back into perception or t
 
 Qwen decides when to call `observe_robot` and when an unresolved job needs `inspect_run`. The MCP server waits for RUA within `run_job` and returns the execution outcome directly. Neither skill needs a routine polling loop.
 
-In the proposed integration, RobHarness forwards the model’s calls and continues collecting `read_telemetry` independently.
+In the proposed integration, RobHarness forwards the model’s calls and continues collecting `read_telemetry` independently. Operator access to native `stop` must stay usable while the model awaits `run_job`. See the [operator stop contract](architecture.md#operator-stop).
 
 Use the SDK's `run_job` outcome for routine execution and measure the physical result separately. `inspect_run` is available when recovery requires a known RUA run ID. The RobHarness migration must support SDK text and images and verify the physical evidence it consumes. The currently separate harness work still expects the older MCP result contract.
 

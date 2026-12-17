@@ -7,7 +7,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import {
-  createRuaClient, executionTraceSchema, jobRunSchema, previewAnswerSchema, robotStateSchema,
+  executionTraceSchema, jobRunSchema, previewAnswerSchema, robotStateSchema,
 } from "hebbian-rua";
 import { z } from "zod";
 
@@ -39,15 +39,15 @@ function simulatorEnvironment() {
 }
 
 const env = simulatorEnvironment();
-const history = createRuaClient(env.RUA_API_URL);
+const operator = new Client({ name: "mujoco-operator", version: "0.1.0" });
 const client = new Client({ name: "robo-infra-mujoco-smoke", version: "0.1.0" });
 
 function log(record: object) {
   console.log(JSON.stringify(record));
 }
 
-async function call(name: string, args: Record<string, unknown> = {}, expectError = false) {
-  const result = CallToolResultSchema.parse(await client.callTool({ name, arguments: args }));
+async function call(name: string, args: Record<string, unknown> = {}, expectError = false, caller = client) {
+  const result = CallToolResultSchema.parse(await caller.callTool({ name, arguments: args }));
   const error = result.content.find(item => item.type === "text");
   if (!!result.isError !== expectError) throw new Error(`${name} failed: ${error?.text.slice(0, 400)}`);
   const data = result.structuredContent ?? z.record(z.string(), z.unknown()).parse(result._meta?.data);
@@ -79,7 +79,7 @@ async function observe() {
 }
 
 async function exercise(initial: Awaited<ReturnType<typeof observe>>, position_mm: number[],
-  expected: "completed" | "canceled" | "stopped") {
+  expected: "completed" | "stopped") {
   // Project every goal independently. Even a holding arm can report a joint
   // fractionally beyond its limit, making replay of measured angles invalid.
   const max_joint_speed_degrees_per_second = expected === "completed" ? 15 : 3;
@@ -98,37 +98,27 @@ async function exercise(initial: Awaited<ReturnType<typeof observe>>, position_m
   const pending = call("run_job", {
     purpose, steps: [{ goal, max_joint_speed_degrees_per_second }],
   }, expected !== "completed");
-  let interruptedId: string | undefined;
-  if (expected !== "completed") {
-    // Native run_job returns its ID at completion. Only the test driver
-    // needs to find this exact job while it is running.
-    const ended = pending.then(() => { throw new Error("Run ended before interruption"); });
+  if (expected === "stopped") {
+    const ended = pending.then(() => { throw new Error("Run ended before operator stop"); });
     const deadline = performance.now() + 30_000;
-    while (performance.now() < deadline) {
+    while (true) {
+      assert(performance.now() < deadline, "Timed out waiting for motion");
       await Promise.race([delay(75), ended]);
-      const { jobs } = await history.searchHistory({ text: purpose });
-      if (!jobs.length) continue;
-      assert.equal(jobs.length, 1);
-      const run_id = z.uuid().parse(jobs[0].run_id);
-      const { data } = await call("robot_status");
-      if (data.mode === "holding") continue;
-      const active = jobRunSchema.parse((await call("inspect_run", { run_id })).data.run);
-      assert.equal(active.id, run_id);
-      assert.equal(active.phase.state, "running");
-      interruptedId = run_id;
-      if (expected === "canceled") {
-        const response = await call("cancel_run", { run_id });
-        assert.equal(response.data.status, "requested");
-      } else {
-        await call("stop");
-      }
-      break;
+      const { data } = await call("robot_status", {}, false, operator);
+      assert.deepEqual(Object.keys(data).sort(), ["arm", "fault", "mode", "revision"]);
+      assert.equal(data.arm, env.RUA_ARM);
+      if (data.mode === "moving") break;
+      assert.equal(data.mode, "holding");
     }
-    assert(interruptedId, "Timed out waiting to interrupt the active run");
+    await call("stop", {}, false, operator);
   }
   const run = jobRunSchema.parse((await pending).data);
   const run_id = z.uuid().parse(run.id);
-  if (interruptedId) assert.equal(run_id, interruptedId);
+  const inspected = await call("inspect_run", { run_id });
+  assert.deepEqual(Object.keys(inspected.data), ["run"]);
+  const record = jobRunSchema.parse(inspected.data.run);
+  assert.equal(record.id, run_id);
+  assert.equal(record.phase.state, expected);
   assert.equal(run.phase.state, expected);
   log({ run_id, expected, goal, max_joint_speed_degrees_per_second });
   const trace = executionTraceSchema.parse((await call("inspect_trace", { run_id })).data.trace);
@@ -161,13 +151,16 @@ function distance(a: number[], b: number[]) {
 }
 
 async function smoke() {
-  await client.connect(new StdioClientTransport({ command: process.execPath, args: ["src/index.ts"], cwd: root, env }));
+  for (const caller of [client, operator]) {
+    await caller.connect(new StdioClientTransport({ command: process.execPath, args: ["src/index.ts"], cwd: root, env }));
+  }
   const { tools } = await client.listTools();
+  assert.equal(tools.length, 9);
   for (const name of ["robot_status", "list_cameras", "observe_robot", "preview_pose",
-    "run_job", "inspect_run", "inspect_trace", "cancel_run", "stop"]) {
+    "run_job", "inspect_run", "inspect_trace", "read_telemetry", "stop"]) {
     assert(tools.some(tool => tool.name === name), `Missing ${name}`);
   }
-  const { data: status } = await call("robot_status");
+  const status = z.record(z.string(), z.unknown()).parse((await call("read_telemetry")).data.status);
   assert.equal(status.instance_id, env.RUA_INSTANCE_ID);
   assert.equal(status.configured_deployment, env.RUA_DEPLOYMENT);
   assert.equal(status.profile, env.RUA_PROFILE);
@@ -188,14 +181,12 @@ async function smoke() {
   const frames = previous.content.filter(block => block.type === "image");
   assert(frames.length > 0, "Expected native job history on the same connection");
   assert.equal(frames.length, z.array(z.string()).parse(previous.names).length);
-  const canceled = await exercise(moved, [180, y - 20, 160], "canceled");
-  await exercise(canceled, [180, y + 20, 160], "stopped");
+  await exercise(moved, [180, y + 20, 160], "stopped");
   log({ result: "MuJoCo MCP smoke passed" });
 }
 
 try {
   await smoke();
 } finally {
-  history.close();
-  await client.close();
+  await Promise.all([operator.close(), client.close()]);
 }

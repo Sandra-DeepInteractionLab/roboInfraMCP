@@ -63,7 +63,7 @@ S-O requires a separate RobHarness change. RobHarness at `3553b79` expects the o
 
 | ID | Planned check and evidence type | Revision and evidence | Result |
 | --- | --- | --- | --- |
-| N4 | Tool discovery, removed call, direct status and inspection, concurrent operator stop in simulation. | Pending | Pending |
+| N4 | Tool discovery, removed call, direct status and inspection, concurrent operator stop in simulation. | `b7323d2` · See N4 evidence below | Passed for MCP |
 | N3 | SDK comparison, scripted stdio including failure and interruption, and simulator checks. | `2916d7b` · SDK parity tests and MuJoCo evidence below | Passed for MCP |
 | N2 | Test delayed completion, interrupted and uncertain runs, settlement and recovery through stdio. | `4bdabce` · Typecheck, 47 offline tests, 10.5-second long poll and direct MuJoCo check below | Passed for MCP |
 | N1 | Compare SDK and MCP schemas and exercise stdio calls, revision forwarding and failure cases. | `81f0b7e` · [Server tests](../test/server.test.ts), [telemetry tests](../test/telemetry.test.ts) and simulation below | Passed for MCP |
@@ -74,6 +74,8 @@ S-O requires a separate RobHarness change. RobHarness at `3553b79` expects the o
 | S-O | Trace model and MCP calls for each skill and a combined job. Confirm that resolved jobs need no inspection call. Check observation revisions and run IDs across telemetry ticks. Exercise stale revisions and an unresolved run. Neither may lead to an unauthorized or duplicate submission. | Pending | Pending |
 
 Compare the same prompts and starting scenes with and without guidance. Record invalid requests, model calls, time to first motion, time to verified completion and false success claims. Keep unsuccessful runs and report hardware results separately.
+
+**N4 minimal helpers.** Typecheck and all 15 offline tests passed. The [stdio smoke](../scripts/sim-smoke.ts) ran on the default cube-free MuJoCo scene using isolated ports 19792 and 19781 and the checkout root. One motion completed (`140fa8e7-91a2-4b23-a37a-34ba9113c777`). During the next motion a second client read `moving` and called native `stop` without a run ID. The waiting job, inspected run, trace and command outcome all reported `stopped` (`6c64f988-d1e2-42ec-81af-1a415e02bc19`). A newer arm sample showed `holding`. This verifies the MCP path in simulation only. The [operator control](../README.md#stop-a-running-job) remains an integration requirement.
 
 **N3 native tools.** Typecheck and 15 offline tests passed, including [direct SDK comparisons](../test/server.test.ts). Tests tied to the removed journal, authorization and transport policies were retired. On the default cube-free MuJoCo fixture the [stdio smoke](../scripts/sim-smoke.ts) used isolated ports 19792 and 19781 because the usual port was occupied. The test client used the matching URL and checkout root. It verified current and historical observations, preview, a completed motion (`1e59b114-c899-4b4a-a902-5590241c700b`), cancellation (`aeca9357-bf52-42c6-ae9d-8a40592df002`), stop (`d353570c-7ef2-417c-8595-a4e7012d5497`) and matching traces. The test driver used SDK history to find the active job by its unique purpose. A separate MCP call returned both telemetry images. Hardware, model selection and harness compatibility remain unverified.
 

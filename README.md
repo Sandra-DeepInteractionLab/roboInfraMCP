@@ -70,15 +70,19 @@ export RUA_SERVER_CONFIG="$PWD/.local/rua/examples/mujoco_sim/server.json"
 export RUA_CAMERAS='sim_overview,sim_wrist'
 ```
 
-Launch `node src/index.ts` from the MCP checkout as the client's stdio subprocess. The server exposes the native RUA SDK tools `observe_robot`, `preview_pose`, `run_job` and `stop`. The status and telemetry helpers use the configured profile, instance and controller to evaluate the target. With two configured cameras, `read_telemetry({})` returns measured arm feedback and both JPEGs. See the [tool contracts](docs/architecture.md#mcp-tools-and-their-rua-operations) and [telemetry fields](docs/architecture.md#read-only-telemetry).
+Launch `node src/index.ts` from the MCP checkout as the client's stdio subprocess. The server exposes the native RUA SDK tools `observe_robot`, `preview_pose`, `run_job` and `stop`. The telemetry helper uses the configured profile, instance and controller to evaluate the target. `robot_status` reads the selected arm’s mode, revision and fault directly from RUA. With two configured cameras, `read_telemetry({})` returns measured arm feedback and both JPEGs. See the [tool contracts](docs/architecture.md#mcp-tools-and-their-rua-operations) and [telemetry fields](docs/architecture.md#read-only-telemetry).
 
 ### Run a job and read its result
 
 Call `run_job` with `purpose` and `steps`. The native tool waits for the RUA result. Read the SDK's returned text and any camera images. Verify the requested physical result with fresh measurements where needed. Earlier steps may have moved the arm even if a later step failed.
 
+### Stop a running job
+
+**Keep an operator-initiated native `stop` call accessible while `run_job` waits.** Use a second MCP client that can act independently of the model loop. Call `stop` for the configured arm, await its result, and confirm the reported stopped state against fresh controller feedback before sending more motion. Ending a client connection can leave accepted work running. This server exposes the tool over stdio. An operator UI has yet to be built.
+
 ### Recover a pending run
 
-If the connection ends during a job, RUA can continue executing accepted work. Use `inspect_run` or `inspect_trace` with the RUA run ID when known. To request cancellation by ID, use `cancel_run`. Confirm the outcome before sending more motion. The native tool surface does not publish an active run ID while the job is waiting.
+Use `inspect_run` with a known RUA run ID to read the raw run record. Use `inspect_trace` if the durable trace is needed. Confirm what happened before sending more motion. The native tool surface does not publish an active run ID while the job is waiting.
 
 ## Exercise the MuJoCo fixture
 
@@ -92,7 +96,7 @@ Download the Apple Silicon CLI archive `rua-macos-arm64.tar.gz` and its matching
 )
 ```
 
-With the default cube-free launcher running, confirm that port 18792 belongs to the fixture and its `/instance` ID matches `RUA_INSTANCE_ID`. From the MCP checkout, enable the simulated arm outside MCP and run the [motion smoke script](scripts/sim-smoke.ts). The script exercises native observation, preview, job execution, stop and same-session camera history. It also checks the inspection and cancellation helpers. The cancellation test finds the in-flight run ID through a direct SDK history lookup.
+With the default cube-free launcher running, confirm that port 18792 belongs to the fixture and its `/instance` ID matches `RUA_INSTANCE_ID`. From the MCP checkout, enable the simulated arm outside MCP and run the [motion smoke script](scripts/sim-smoke.ts). The script exercises native observation, preview, job execution and same-session camera history. It checks the inspection helpers and uses an independent MCP client to call native `stop` during an active job.
 
 ```sh
 .local/bin/rua --server http://127.0.0.1:18792 enable arm
@@ -105,7 +109,7 @@ To shut down the simulator, confirm the run has reached a terminal state and ver
 
 Physical acceptance is pending. The intended path is an operator-supervised [local RUA SO-101 deployment][hardware] with `hardware` mode in the RUA launch configuration. Set `RUA_DEPLOYMENT=hardware`, use the absolute path of that same configuration in `RUA_SERVER_CONFIG`, and set `RUA_API_URL` to the confirmed loopback endpoint. Pin its confirmed `RUA_INSTANCE_ID`, reported `RUA_PROFILE`, configured `RUA_CONTROLLER` and `RUA_ARM`, and the required local camera names in `RUA_CAMERAS`.
 
-Use the local snapshots configuration where camera evidence is required. The MCP path uses a self-hosted endpoint without cloud credentials. Hardware enablement remains an independent operator action. Physical capture timestamps, calibration, controller feedback, and the stop and cancellation paths still need verification on the actual deployment.
+Use the local snapshots configuration where camera evidence is required. The MCP path uses a self-hosted endpoint without cloud credentials. Hardware enablement remains an independent operator action. Physical capture timestamps, calibration, controller feedback, and the stop path still need verification on the actual deployment.
 
 [build]: https://github.com/Hebbian-Robotics/rua/blob/16dd7f9dc4c574a74e7415308f77d19ddf89d397/docs/install-from-source.md
 [cli]: https://github.com/Hebbian-Robotics/rua/releases/tag/v0.2.3
