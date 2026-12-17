@@ -80,9 +80,8 @@ async function observe() {
     assert(bytes.length > 4 && bytes.readUInt16BE() === 0xffd8 && bytes.readUInt16BE(bytes.length - 2) === 0xffd9);
     return { ...metadata, jpeg_bytes: bytes.length };
   });
-  const observation_id = z.uuid().parse(data.observation_id);
-  log({ observation_id, sampled: arm.sampled_unix_nano, position_m: arm.tool.position, evidence });
-  return { observation_id, position: arm.tool.position,
+  log({ revision: arm.revision, sampled: arm.sampled_unix_nano, position_m: arm.tool.position, evidence });
+  return { position: arm.tool.position,
     sampled: BigInt(arm.sampled_unix_nano), commandId: arm.last_command?.command_id };
 }
 
@@ -124,7 +123,7 @@ async function exercise(initial: Awaited<ReturnType<typeof observe>>, position_m
   assert(distance(initial.position, before.position) < 0.005, "Tool moved during preview");
   const goal = { position_mm, orientation: { quaternion: outcome.pose.quaternion } };
   const { data } = await call("run_job", {
-    observation_id: before.observation_id, purpose: `MuJoCo smoke test for ${expected}`,
+    purpose: `MuJoCo smoke test for ${expected}`,
     steps: [{ goal, max_joint_speed_degrees_per_second }],
   });
   assert.equal(data.status, "accepted");

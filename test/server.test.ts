@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createRobotToolCatalog } from "hebbian-rua";
 import { configuration, restrictTransport } from "../src/config.ts";
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, readdirSync, renameSync } from "node:fs";
@@ -7,8 +8,8 @@ import { join } from "node:path";
 import metadata from "../package.json" with { type: "json" };
 import { fixture } from "./fixture.ts";
 
-const job = (observation_id: unknown) => ({
-  observation_id, purpose: "test", steps: [{ goal: { joints_degrees: [90, 0, 0, 0, 0] } }],
+const job = () => ({
+  purpose: "test", steps: [{ goal: { joints_degrees: [90, 0, 0, 0, 0] } }],
 });
 
 test("local deployment configuration rejects alternate origins, credentials and paths", () => {
@@ -17,6 +18,22 @@ test("local deployment configuration rejects alternate origins, credentials and 
   }
   assert.throws(() => configuration({ RUA_DEPLOYMENT: "cloud" }));
   assert.throws(() => configuration({ RUA_CAMERAS: "wrist,wrist" }));
+});
+
+test("native job arguments submit without an observation and carry the preflight revision", async t => {
+  const f = await fixture(t);
+  const { call, client } = await f.connect();
+  const catalog = (await client.listTools()).tools;
+  for (const native of createRobotToolCatalog().tools) {
+    assert.deepEqual(catalog.find(tool => tool.name === native.name)?.inputSchema, native.parameters);
+  }
+  assert(!JSON.stringify(catalog).includes("observation_id"));
+  await call("run_job", { ...job(), observation_id: crypto.randomUUID() }, true);
+  assert.equal(f.jobs.length, 0);
+  f.config.arm.revision = 11;
+  assert.equal((await call("run_job", job())).data.status, "accepted");
+  assert.deepEqual(f.jobs[0].expected_revisions, { arm: 11 });
+  assert(!f.requests.includes("/observations"));
 });
 
 test("stdio tools, observations, preview and SDK job admission, cancellation and trace", async t => {
@@ -33,15 +50,16 @@ test("stdio tools, observations, preview and SDK job admission, cancellation and
   assert.equal(snapshot.content[1].data, f.config.jpeg);
   assert.match(JSON.stringify(snapshot.data.cameras), /captured_at_unix_ns/);
   assert(!JSON.stringify(snapshot.data).includes(f.config.jpeg));
-  assert(snapshot.data.observation_id);
+  assert.deepEqual(snapshot.data.blockers, []);
+  assert(!Object.hasOwn(snapshot.data, "observation_id"));
   const poses = [{ pose: { position_mm: [180, 0, 160] } }];
   const preview = await call("preview_pose", { poses });
   assert.match(JSON.stringify(preview.data), /unreachable/);
   assert.deepEqual(preview.data.requested, { poses });
-  await call("run_job", { ...job(snapshot.data.observation_id), steps: [{ gripper_opening: 2 }] }, true);
+  await call("run_job", { ...job(), steps: [{ gripper_opening: 2 }] }, true);
   await call("stop", { arm: "other" }, true);
   assert.equal(f.jobs.length, 0);
-  const receipt = (await call("run_job", job(snapshot.data.observation_id))).data;
+  const receipt = (await call("run_job", job())).data;
   const run_id = receipt.run_id;
   assert.equal(receipt.status, "accepted");
   assert.equal(receipt.operation_id, run_id);
@@ -52,7 +70,7 @@ test("stdio tools, observations, preview and SDK job admission, cancellation and
   assert.equal(request.request_id, run_id);
   assert.equal(request.server_instance_id, f.config.instance);
   assert.match(JSON.stringify(request.program), /1\.570796/);
-  await call("run_job", job(snapshot.data.observation_id), true);
+  await call("run_job", job(), true);
   assert.equal((await call("inspect_run", { run_id })).data.outcome, "running");
   assert.equal((await call("cancel_run", { run_id })).data.status, "requested");
   assert.equal((await call("robot_status")).data.pending_run_id, run_id);
@@ -76,7 +94,7 @@ test("stop is delivered before a pending job submission replies", async t => {
   const f = await fixture(t);
   f.config.hold = true;
   const { call } = await f.connect();
-  const start = call("run_job", job((await call("observe_robot")).data.observation_id));
+  const start = call("run_job", job());
   await Promise.race([f.submitted, start.then(() => assert.fail("submission never held"))]);
   assert.equal((await call("stop")).data.status, "requested");
   assert(f.requests.includes("/commands"));
@@ -88,19 +106,19 @@ test("lost admission reply blocks replay across restarts until terminal inspecti
   const f = await fixture(t);
   const first = await f.connect();
   f.config.drop = true;
-  const submitted = await first.call("run_job", job((await first.call("observe_robot")).data.observation_id), true);
+  const submitted = await first.call("run_job", job(), true);
   const run_id = submitted.data.run_id;
   assert.equal(submitted.data.error, "submission_unknown");
   assert.equal(run_id, f.run().id);
   await first.client.close();
   const { call } = await f.connect();
   assert.equal((await call("robot_status")).data.pending_run_id, run_id);
-  assert.equal((await call("observe_robot")).data.observation_id, null);
-  await call("run_job", job(crypto.randomUUID()), true);
+  assert.deepEqual((await call("observe_robot")).data.blockers, ["observation_superseded_or_job_pending"]);
+  await call("run_job", job(), true);
   assert.equal(f.jobs.length, 1);
   f.run().phase = { state: "completed" };
   assert.equal((await call("inspect_run", { run_id })).data.resolved, true);
-  assert((await call("observe_robot")).data.observation_id);
+  assert.deepEqual((await call("observe_robot")).data.blockers, []);
 });
 
 test("wrong mode, target, stale feedback and stale observations forbid dispatch", async t => {
@@ -108,17 +126,16 @@ test("wrong mode, target, stale feedback and stale observations forbid dispatch"
   const { call } = await f.connect();
   const mismatch = await f.connect({ RUA_DEPLOYMENT: "simulator" });
   assert.equal((await mismatch.call("robot_status")).data.ready, false);
-  assert.equal((await mismatch.call("observe_robot")).data.observation_id, null);
+  assert.deepEqual((await mismatch.call("observe_robot")).data.blockers, ["target_unverified"]);
   await mismatch.call("stop", {}, true);
   const attempt = async (change: () => void) => {
-    const id = (await call("observe_robot")).data.observation_id;
-    assert(id);
+    assert.deepEqual((await call("observe_robot")).data.blockers, []);
     change();
-    await call("run_job", job(id), true);
+    await call("run_job", job(), true);
     assert.equal(f.jobs.length, 0);
   };
   await attempt(() => f.config.arm.mode = "disabled");
-  assert.equal((await call("observe_robot")).data.observation_id, null);
+  assert.deepEqual((await call("observe_robot")).data.blockers, ["arm_disabled"]);
   f.config.arm.mode = "holding";
   await attempt(() => f.config.live = false);
   f.config.arm.sampled_unix_nano = "100";
@@ -131,7 +148,7 @@ test("wrong mode, target, stale feedback and stale observations forbid dispatch"
   await call("observe_robot", {}, true);
   f.config.camera = true;
   f.config.staleCamera = true;
-  assert.equal((await call("observe_robot")).data.observation_id, null);
+  assert.deepEqual((await call("observe_robot")).data.blockers, ["camera_unavailable_or_stale"]);
   f.config.staleCamera = false;
   await attempt(() => f.config.controller = "other");
   f.config.controller = "main";
@@ -156,21 +173,21 @@ test("only verified simulator captures may use a fresh ordered retrieval interva
   const { call } = await f.connect();
   f.config.nullCapture = true;
   const observed = await call("observe_robot");
-  assert(observed.data.observation_id);
+  assert.deepEqual(observed.data.blockers, []);
   assert.match(JSON.stringify(observed.data.cameras), /simulator_retrieval/);
   assert.match(JSON.stringify(observed.data.cameras), /"captured_at_unix_ns":null/);
   const now = Date.now()/1000;
   for (const bounds of [[now - 5, now], [now, now - 1], [now, now + 60]]) {
     f.config.bounds = bounds;
-    assert.equal((await call("observe_robot")).data.observation_id, null);
+    assert.deepEqual((await call("observe_robot")).data.blockers, ["camera_unavailable_or_stale"]);
   }
   f.config.bounds = undefined;
   f.config.nullCapture = false;
   f.config.staleCamera = true;
-  assert.equal((await call("observe_robot")).data.observation_id, null);
+  assert.deepEqual((await call("observe_robot")).data.blockers, ["camera_unavailable_or_stale"]);
   const g = await fixture(t, "hardware");
   g.config.nullCapture = true;
-  assert.equal((await (await g.connect()).call("observe_robot")).data.observation_id, null);
+  assert.deepEqual((await (await g.connect()).call("observe_robot")).data.blockers, ["camera_unavailable_or_stale"]);
 });
 
 test("wrong profile blocks status, simulator freshness fallback, admission and controls", async t => {
@@ -178,20 +195,20 @@ test("wrong profile blocks status, simulator freshness fallback, admission and c
   const { call } = await f.connect();
   f.config.nullCapture = true;
   const original = f.config.profile;
-  const id = (await call("observe_robot")).data.observation_id;
-  assert(id);
+  assert.deepEqual((await call("observe_robot")).data.blockers, []);
   f.config.profile = "wrong";
   const status = (await call("robot_status")).data;
   assert.equal(status.ready, false);
   assert.deepEqual(status.blockers, ["target_unverified"]);
-  assert.equal((await call("run_job", job(id), true)).data.error, "motion_blocked");
+  assert.equal((await call("run_job", job(), true)).data.error, "motion_blocked");
   assert.equal(f.jobs.length, 0);
   const observed = (await call("observe_robot")).data;
-  assert.equal(observed.observation_id, null);
+  assert.equal(observed.observation_id, undefined);
   assert.deepEqual(observed.blockers, ["target_unverified", "camera_unavailable_or_stale"]);
   assert.match(JSON.stringify(observed.cameras), /"freshness_source":null/);
   f.config.profile = original;
-  const { run_id } = (await call("run_job", job((await call("observe_robot")).data.observation_id))).data;
+  assert.deepEqual((await call("observe_robot")).data.blockers, []);
+  const { run_id } = (await call("run_job", job())).data;
   f.config.profile = "wrong";
   assert.equal((await call("stop", {}, true)).data.error, "target_unverified");
   assert.equal((await call("cancel_run", { run_id }, true)).data.error, "target_unverified");
@@ -204,7 +221,7 @@ test("refused and ambiguous submissions are distinct, and trace rejection reconc
   const { call } = await f.connect();
   for (const code of [422, 409]) {
     f.config.refusal = code;
-    const receipt = (await call("run_job", job((await call("observe_robot")).data.observation_id), true)).data;
+    const receipt = (await call("run_job", job(), true)).data;
     assert.equal(receipt.http_status, code);
     if (code === 422) assert.match(String(receipt.next), /inspect_trace/);
     assert.equal(receipt.error, code === 422 ? "submission_refused" : "submission_unknown");
@@ -218,9 +235,9 @@ test("refused and ambiguous submissions are distinct, and trace rejection reconc
 test("gripper units and unknown terminal outcome on scripted hardware", async t => {
   const f = await fixture(t, "hardware");
   const { call } = await f.connect();
-  const snapshot = (await call("observe_robot")).data;
+  assert.deepEqual((await call("observe_robot")).data.blockers, []);
   const { run_id } = (await call("run_job", {
-    observation_id: snapshot.observation_id, purpose: "test", steps: [{ gripper_opening: 0.45 }],
+    purpose: "test", steps: [{ gripper_opening: 0.45 }],
   })).data;
   assert.deepEqual(f.run().requested_steps[0].arms.arm, { kind: "gripper", gripper_opening: 0.45 });
   f.run().phase = { state: "stopped", failure: { stage: "admission_unknown", detail: "lost", step: 0 } };
@@ -228,15 +245,15 @@ test("gripper units and unknown terminal outcome on scripted hardware", async t 
   assert.equal(inspected.outcome, "uncertain");
   assert.equal(inspected.resolved, false);
   assert.equal((await call("robot_status")).data.pending_run_id, run_id);
-  assert.equal((await call("observe_robot")).data.observation_id, null);
+  assert.deepEqual((await call("observe_robot")).data.blockers, ["observation_superseded_or_job_pending"]);
 });
 
 test("two MCP processes sharing a journal can only submit one pending run", async t => {
   const f = await fixture(t);
   const clients = await Promise.all([f.connect(), f.connect()]);
-  const observations = await Promise.all(clients.map(c => c.call("observe_robot")));
-  const results = await Promise.all(clients.map(async (c,i) => {
-    const args = job(observations[i].data.observation_id);
+  await Promise.all(clients.map(c => c.call("observe_robot")));
+  const results = await Promise.all(clients.map(async c => {
+    const args = job();
     return c.client.callTool({ name: "run_job", arguments: args });
   }));
   assert.equal(results.filter(r => r.isError).length, 1);
@@ -247,7 +264,7 @@ for (const inspect of ["inspect_run", "inspect_trace"]) test(inspect + " require
   const field = inspect === "inspect_run" ? "run" : "trace";
   const f = await fixture(t);
   const { call } = await f.connect();
-  const { run_id } = (await call("run_job", job((await call("observe_robot")).data.observation_id))).data;
+  const { run_id } = (await call("run_job", job())).data;
   const run = f.run();
   const arm = f.config.arm;
   const finished = String(BigInt(Date.now() - 100) * 1_000_000n);
@@ -305,7 +322,7 @@ for (const inspect of ["inspect_run", "inspect_trace"]) test(inspect + " require
   assert.equal(inspected.resolved, true);
   assert.match(JSON.stringify(inspected.reconciliation), /issued/);
   assert.equal((await call("robot_status")).data.pending_run_id, null);
-  assert((await call("observe_robot")).data.observation_id);
+  assert.deepEqual((await call("observe_robot")).data.blockers, []);
   assert.equal(f.jobs.length, 1);
 });
 
@@ -314,9 +331,9 @@ for (const interrupt of ["stop", "cancel_run", "stale", "disconnect"] as const) 
     const f = await fixture(t);
     const { call } = await f.connect();
     const other = interrupt === "cancel_run" ? await f.connect() : undefined;
-    const id = (await call("observe_robot")).data.observation_id;
+    assert.deepEqual((await call("observe_robot")).data.blockers, []);
     f.config.instancesUntilPause = 2; // status preflight, then the SDK's final read
-    const start = call("run_job", job(id), true);
+    const start = call("run_job", job(), true);
     await Promise.race([f.paused, start.then(() => assert.fail("expected SDK read"))]);
     const run_id = (await call("robot_status")).data.pending_run_id;
     assert(run_id);
@@ -334,7 +351,7 @@ for (const interrupt of ["stop", "cancel_run", "stale", "disconnect"] as const) 
     assert.equal((await start).data.error, "job_not_submitted");
     assert(!f.requests.includes("/job-runs"));
     assert.equal((await call("robot_status")).data.pending_run_id, null);
-    assert((await call("observe_robot")).data.observation_id);
+    assert.deepEqual((await call("observe_robot")).data.blockers, []);
   });
 }
 
@@ -342,7 +359,7 @@ test("truncated 200 response never resends the job and keeps recovery pending", 
   const f = await fixture(t);
   f.config.truncate = true;
   const { call } = await f.connect();
-  const result = await call("run_job", job((await call("observe_robot")).data.observation_id), true);
+  const result = await call("run_job", job(), true);
   assert.equal(result.data.error, "submission_unknown");
   assert.equal(f.requests.filter(path => path === "/job-runs").length, 1);
   assert.equal((await call("robot_status")).data.pending_run_id, f.run().id);
@@ -352,11 +369,11 @@ test("rejection evidence from a different instance cannot clear a pending operat
   const f = await fixture(t);
   f.config.refusal = 409;
   const { call } = await f.connect();
-  const { run_id } = (await call("run_job", job((await call("observe_robot")).data.observation_id), true)).data;
+  const { run_id } = (await call("run_job", job(), true)).data;
   f.config.traceInstance = crypto.randomUUID();
   assert.equal((await call("inspect_trace", { run_id }, true)).data.error, "trace_mismatch");
   assert.equal((await call("robot_status")).data.pending_run_id, run_id);
-  assert.equal((await call("observe_robot")).data.observation_id, null);
+  assert.deepEqual((await call("observe_robot")).data.blockers, ["observation_superseded_or_job_pending"]);
   f.config.traceInstance = f.config.instance;
   assert.equal((await call("inspect_trace", { run_id })).data.outcome, "refused");
   assert.equal((await call("robot_status")).data.pending_run_id, null);
@@ -365,7 +382,7 @@ test("rejection evidence from a different instance cannot clear a pending operat
 test("only a matching conclusive durable trace can reconcile an expired live run", async t => {
   const f = await fixture(t);
   const { call } = await f.connect();
-  const { run_id } = (await call("run_job", job((await call("observe_robot")).data.observation_id))).data;
+  const { run_id } = (await call("run_job", job())).data;
   f.config.expired = true;
   await call("inspect_run", { run_id }, true);
   f.run().phase = { state: "stopped", failure: { stage: "admission_unknown", step: 0, detail: "unknown" } };
@@ -381,7 +398,7 @@ test("only a matching conclusive durable trace can reconcile an expired live run
   assert.equal(trace.data.outcome, "canceled");
   assert.equal(trace.data.resolved, true);
   assert.equal((await call("robot_status")).data.pending_run_id, null);
-  assert((await call("observe_robot")).data.observation_id);
+  assert.deepEqual((await call("observe_robot")).data.blockers, []);
 });
 
 test("legacy pending entries remain protected after journal upgrade", async t => {
@@ -396,7 +413,7 @@ test("legacy pending entries remain protected after journal upgrade", async t =>
   assert.equal((await call("robot_status")).data.pending_run_id, run_id);
   await call("stop");
   assert.equal((await call("robot_status")).data.pending_run_id, run_id);
-  assert.equal((await call("observe_robot")).data.observation_id, null);
+  assert.deepEqual((await call("observe_robot")).data.blockers, ["observation_superseded_or_job_pending"]);
 });
 
 test("the dispatch gate rejects unrelated origins, Request objects and unknown job encodings", async t => {
@@ -422,11 +439,11 @@ test("the dispatch gate rejects unrelated origins, Request objects and unknown j
 test("a contended dispatch claim blocks the POST and clears the unsent reservation", async t => {
   const f = await fixture(t);
   const { call } = await f.connect();
-  const id = (await call("observe_robot")).data.observation_id;
+  assert.deepEqual((await call("observe_robot")).data.blockers, []);
   f.config.instancesUntilPause = 2;
   f.config.live = false;
   f.config.arm.sampled_unix_nano = String(BigInt(Date.now() - 1000) * 1_000_000n);
-  const start = call("run_job", job(id), true);
+  const start = call("run_job", job(), true);
   await Promise.race([f.paused, start.then(() => assert.fail("expected SDK read"))]);
   const db = new DatabaseSync(join(f.env.RUA_STATE_DIR, "runs.sqlite"));
   try {
@@ -441,31 +458,31 @@ test("a contended dispatch claim blocks the POST and clears the unsent reservati
   assert(!f.requests.includes("/job-runs"));
   f.config.live = true;
   assert.equal((await call("robot_status")).data.pending_run_id, null);
-  assert((await call("observe_robot")).data.observation_id);
+  assert.deepEqual((await call("observe_robot")).data.blockers, []);
 });
 
 test("peer stop invalidates observations even before a preflight reserves its run", async t => {
   const f = await fixture(t);
   const first = await f.connect();
   const peer = await f.connect();
-  const id = (await first.call("observe_robot")).data.observation_id;
+  assert.deepEqual((await first.call("observe_robot")).data.blockers, []);
   f.config.instancesUntilPause = 1;
-  const start = first.call("run_job", job(id), true);
+  const start = first.call("run_job", job(), true);
   await Promise.race([f.paused, start.then(() => assert.fail("expected preflight"))]);
   assert.equal((await peer.call("robot_status")).data.pending_run_id, null);
   assert.equal((await peer.call("stop")).data.status, "requested");
   f.resume();
   assert.equal((await start).data.error, "stale_observation");
   assert(!f.requests.includes("/job-runs"));
-  assert((await first.call("observe_robot")).data.observation_id);
+  assert.deepEqual((await first.call("observe_robot")).data.blockers, []);
 });
 
 for (const action of ["stop", "cancel_run"]) {
   test(action + " reaches RUA during a journal writer lock", async t => {
     const f = await fixture(t);
     const { call } = await f.connect();
-    const id = (await call("observe_robot")).data.observation_id;
-    const { run_id } = (await call("run_job", job(id))).data;
+    assert.deepEqual((await call("observe_robot")).data.blockers, []);
+    const { run_id } = (await call("run_job", job())).data;
     const db = new DatabaseSync(join(f.env.RUA_STATE_DIR, "runs.sqlite"));
     try {
       db.exec("BEGIN IMMEDIATE");
@@ -482,9 +499,9 @@ for (const action of ["stop", "cancel_run"]) {
 test("an unsent reservation recovers after a prolonged journal writer lock", async t => {
   const f = await fixture(t);
   const { call } = await f.connect();
-  const id = (await call("observe_robot")).data.observation_id;
+  assert.deepEqual((await call("observe_robot")).data.blockers, []);
   f.config.instancesUntilPause = 2;
-  const start = call("run_job", job(id), true);
+  const start = call("run_job", job(), true);
   await Promise.race([f.paused, start.then(() => assert.fail("expected SDK read"))]);
   const db = new DatabaseSync(join(f.env.RUA_STATE_DIR, "runs.sqlite"));
   try {
@@ -497,10 +514,10 @@ test("an unsent reservation recovers after a prolonged journal writer lock", asy
   assert.equal((await start).data.error, "job_not_submitted");
   assert(!f.requests.includes("/job-runs"));
   assert.equal((await call("robot_status")).data.pending_run_id, null);
-  assert((await call("observe_robot")).data.observation_id);
+  assert.deepEqual((await call("observe_robot")).data.blockers, []);
 });
 
-test("peer stop during observation prevents a motion grant", async t => {
+test("peer stop during observation invalidates the observation", async t => {
   const f = await fixture(t);
   const first = await f.connect();
   const peer = await f.connect();
@@ -509,8 +526,8 @@ test("peer stop during observation prevents a motion grant", async t => {
   await Promise.race([f.paused, pending.then(() => assert.fail("expected in-flight observation"))]);
   assert.equal((await peer.call("stop")).data.status, "requested");
   f.resume();
-  assert.equal((await pending).data.observation_id, null);
-  assert((await first.call("observe_robot")).data.observation_id);
+  assert.deepEqual((await pending).data.blockers, ["observation_superseded_or_job_pending"]);
+  assert.deepEqual((await first.call("observe_robot")).data.blockers, []);
 });
 
 function blockMarker(root: string) {
@@ -534,8 +551,8 @@ test("stop reports degraded peer protection and still reaches RUA on marker fail
 test("exclusive journal lock blocks cancellation safely and leaves verified stop available", async t => {
   const f = await fixture(t);
   const { call } = await f.connect();
-  const id = (await call("observe_robot")).data.observation_id;
-  const { run_id } = (await call("run_job", job(id))).data;
+  assert.deepEqual((await call("observe_robot")).data.blockers, []);
+  const { run_id } = (await call("run_job", job())).data;
   const db = new DatabaseSync(join(f.env.RUA_STATE_DIR, "runs.sqlite"));
   try {
     db.exec("BEGIN EXCLUSIVE");
@@ -562,8 +579,8 @@ for (const tool of ["stop", "cancel_run"]) {
       const f = await fixture(t);
       const { call } = await f.connect();
       await call("stop");
-      const id = (await call("observe_robot")).data.observation_id;
-      const { run_id } = (await call("run_job", job(id))).data;
+      assert.deepEqual((await call("observe_robot")).data.blockers, []);
+      const { run_id } = (await call("run_job", job())).data;
       blockMarker(f.env.RUA_STATE_DIR);
       const db = new DatabaseSync(join(f.env.RUA_STATE_DIR, "runs.sqlite"));
       const args = tool === "cancel_run" ? { run_id } : {};
@@ -588,9 +605,9 @@ test("cancel_run preserves peer warning when withdrawing an unsent job times out
   const f = await fixture(t);
   const { call } = await f.connect();
   await call("stop");
-  const id = (await call("observe_robot")).data.observation_id;
+  assert.deepEqual((await call("observe_robot")).data.blockers, []);
   f.config.instancesUntilPause = 2;
-  const start = call("run_job", job(id), true);
+  const start = call("run_job", job(), true);
   await Promise.race([f.paused, start.then(() => assert.fail("expected SDK read"))]);
   const run_id = (await call("robot_status")).data.pending_run_id;
   assert(run_id);

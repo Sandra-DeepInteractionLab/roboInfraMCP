@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import {
-  createRobotTools, createRuaClient, newOperationId, jobOutcome,
+  createRobotTools, createRuaClient, jobOutcome,
   robotStateSchema, cameraListingSchema, serverInstanceSchema, ruaRequest, RuaHttpError,
   type ArmState, type JobRun, type ObservationFrameSchemaType, type PosePreviewBatchResponseSchemaType,
   type RobotState, type RuaClient,
@@ -12,10 +12,9 @@ import { openJournal } from "./journal.ts";
 import { valid } from "./tools.ts";
 
 type Data = Record<string, unknown>;
-type Observation = { id: string; arm: ArmState; expires: number; instance: string; token: string };
+type Observation = { revision: number; commandId?: string; instance: string; token: string };
 type Frame = ObservationFrameSchemaType;
 const maxFeedbackAgeMs = 1500;
-const observationLifetimeMs = 30_000;
 const units = { position: "m", angle: "rad", opening: "fraction", pose_frame: "RUA world" };
 
 function reply(data: Data, images: string[] = [], isError = false): CallToolResult {
@@ -70,11 +69,13 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
   const { origin, arm, controller, cameras } = config;
   const client = createRuaClient(origin);
   const journal = openJournal(config);
-  let observation: Observation | undefined;
+  // A new client can submit from preflight. Once it observes, never silently
+  // substitute a newer revision for stale or interrupted evidence.
+  let observation: Observation | null | undefined;
   let generation = 0;
   function invalidate() {
     generation++;
-    observation = undefined;
+    observation = null;
   }
   const instance = async () => serverInstanceSchema.parse(await ruaRequest(origin + "/instance")).id;
   const cameraList = async () => cameraListingSchema.array().parse(await ruaRequest(origin + "/cameras"));
@@ -157,7 +158,7 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
     }, signal);
   }
 
-  // Read only. Unlike observe(), this must never supersede a submission ID,
+  // Read only. Unlike observe(), this must never supersede the observed revision,
   // even when validation fails or a stop overlaps the capture.
   async function telemetry(signal: AbortSignal) {
     if (cameras.length !== 2) return failure("two_cameras_required");
@@ -240,12 +241,10 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
     if (start !== generation || token !== journal.generation() || journal.pending()) {
       blockers.push("observation_superseded_or_job_pending");
     }
-    const current = live && !blockers.length
-      ? { token, id: newOperationId(), arm: live, expires: performance.now() + observationLifetimeMs, instance: target.id }
-      : undefined;
-    if (current) observation = current;
-    return reply({ source: "current", state: captured.state, units, cameras: records, blockers,
-      observation_id: current?.id ?? null }, images);
+    if (live && !blockers.length) {
+      observation = { token, revision: live.revision, commandId: live.last_command?.command_id, instance: target.id };
+    }
+    return reply({ source: "current", state: captured.state, units, cameras: records, blockers }, images);
   }
 
   async function preview(args: Data, request: string, signal: AbortSignal) {
@@ -266,16 +265,16 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
 
   async function submit(args: Data, request: string, signal: AbortSignal) {
     const saved = observation;
-    if (!saved || saved.id !== args.observation_id) return failure("fresh_observation_required", { pending_run_id: journal.pending() });
+    const checkedGeneration = generation;
+    const token = saved?.token ?? journal.generation();
     const now = await status();
-    if (!now.ready) return failure("motion_blocked", now);
-    if (saved !== observation || saved.token !== journal.generation() || saved.expires < performance.now() ||
-        saved.instance !== now.instance_id || saved.arm.revision !== now.revision || saved.arm.last_command?.command_id !== now.last_command_id) {
+    if (!now.ready || now.revision === undefined) return failure("motion_blocked", now);
+    if (saved === null || checkedGeneration !== generation || token !== journal.generation() ||
+        (saved && (saved.instance !== now.instance_id || saved.revision !== now.revision ||
+          saved.commandId !== now.last_command_id))) {
       return failure("stale_observation");
     }
-    invalidate();
-    const checkedGeneration = generation;
-    const { observation_id: _, ...input } = args;
+    const revision = saved?.revision ?? now.revision;
     const submission = Promise.withResolvers<CallToolResult>();
     const wait = new AbortController();
     let dispatched: string | undefined;
@@ -286,7 +285,7 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
     const connection: RuaClient = { ...client, async startJobExecution(job, purpose, capture, options) {
       const id = options?.operationId;
       const stillValid = () => !signal.aborted && checkedGeneration === generation &&
-        saved.token === journal.generation() && saved.expires > performance.now() && fresh(now.sampled_unix_nano);
+        token === journal.generation() && fresh(now.sampled_unix_nano);
       if (!id || !stillValid()) throw new Error("Submission preempted");
       const reservation = journal.reserve(id, request, now.instance_id);
       if (!reservation) throw new Error("Submission preempted");
@@ -319,8 +318,8 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
     } };
     const view = createRobotTools({ connection, arm, cameras, signal: AbortSignal.any([signal, wait.signal]) });
     try {
-      const execution = view.execute([{ id: request, name: "run_job", arguments: input }],
-        { [arm]: saved.arm.revision });
+      const execution = view.execute([{ id: request, name: "run_job", arguments: args }],
+        { [arm]: revision });
       return await Promise.race([submission.promise, execution.then(() => dispatched
         ? failure("submission_unknown", { operation_id: dispatched, run_id: dispatched })
         : failure("job_not_submitted", { pending_run_id: journal.pending() }))]);

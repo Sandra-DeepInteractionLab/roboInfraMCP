@@ -49,15 +49,14 @@ test("combined feedback exposes only named physical evidence, even while disable
   assert(!JSON.stringify(second.content).includes("999999"));
 });
 
-test("successful and failed background reads leave an outstanding single-use authorization intact", async t => {
+test("successful and failed background reads leave the observed revision intact", async t => {
   const f = await setup(t);
   const { call, config } = f;
-  const { observation_id } = (await call("observe_robot")).data;
-  assert(observation_id);
+  assert.deepEqual((await call("observe_robot")).data.blockers, []);
   config.staleCamera = true;
   await call("read_telemetry", {}, true);
   config.staleCamera = false;
-  const job = { observation_id, purpose: "test", steps: [{ gripper_opening: 0.5 }] };
+  const job = { purpose: "test", steps: [{ gripper_opening: 0.5 }] };
   config.instancesUntilPause = 1;
   const submitted = call("run_job", job);
   await f.paused;
@@ -72,6 +71,28 @@ test("successful and failed background reads leave an outstanding single-use aut
   assert.equal((status as { pending_run_id: string }).pending_run_id, receipt.data.run_id);
   await call("run_job", job, true);
   assert.equal(f.jobs.length, 1);
+});
+
+test("telemetry cannot silently advance a previously observed revision", async t => {
+  const f = await setup(t);
+  const { call, config } = f;
+  const job = { purpose: "test", steps: [{ gripper_opening: 0.5 }] };
+  await call("observe_robot");
+  const first = await call("run_job", job);
+  f.run().phase = { state: "completed" };
+  await call("inspect_run", { run_id: first.data.run_id });
+  // The fixture holds revision and last command fixed. Reuse remains valid
+  // until the controller changes, even across separate resolved jobs.
+  const second = await call("run_job", job);
+  f.run().phase = { state: "completed" };
+  await call("inspect_run", { run_id: second.data.run_id });
+  config.arm.revision++;
+  await call("read_telemetry");
+  assert.equal((await call("run_job", job, true)).data.error, "stale_observation");
+  assert.equal(f.jobs.length, 2);
+  await call("observe_robot");
+  await call("run_job", job);
+  assert.deepEqual(f.jobs[2].expected_revisions, { arm: 8 });
 });
 
 test("stop completes during a paused telemetry read and invalidates the in-flight sample", async t => {

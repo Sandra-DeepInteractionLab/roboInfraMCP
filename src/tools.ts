@@ -12,18 +12,12 @@ function helper(name: string, description: string, run = false): Tool {
 
 export const tools: Tool[] = [
   helper("robot_status", "Read the configured target, motion blockers and pending run ID."),
-  { ...helper("read_telemetry", "Read current arm feedback and both configured views without changing job authorization."),
+  { ...helper("read_telemetry", "Read current arm feedback and both configured views without changing the observed revision."),
     annotations: { readOnlyHint: true } },
   helper("list_cameras", "List local RUA cameras and their availability."),
   ...createRobotToolCatalog().tools.map(({ name, description, parameters }): Tool => {
-    const inputSchema = parameters as Tool["inputSchema"];
-    if (name === "run_job") {
-      inputSchema.properties = { ...inputSchema.properties, observation_id: uuid };
-      inputSchema.required = [...(inputSchema.required ?? []), "observation_id"];
-      description = "Submit one job using a fresh observation_id from observe_robot. Returns a run_id on acceptance. Call inspect_run to verify completion. " + description;
-    }
-    if (name === "observe_robot") description += " A current observation returns a single-use observation_id for run_job.";
-    return { name, description, inputSchema };
+    if (name === "run_job") description = "Returns a run_id on acceptance. Call inspect_run to verify completion. " + description;
+    return { name, description, inputSchema: parameters as Tool["inputSchema"] };
   }),
   helper("inspect_run", "Read a submitted run and reconcile a terminal outcome before moving again.", true),
   helper("cancel_run", "Request cancellation by run ID. Inspect the run to confirm the outcome.", true),
