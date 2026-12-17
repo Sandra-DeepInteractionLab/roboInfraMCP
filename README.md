@@ -57,7 +57,9 @@ python3 scripts/sim-start.py --with-cube
 
 ## Connect an MCP client
 
-Confirm that the endpoint belongs to the simulator server you launched with the pinned RUA configuration. Read its instance ID with `curl -fsS http://127.0.0.1:18792/instance`. The native session uses the endpoint, arm and camera settings. Set the confirmed instance ID and absolute configuration path to use the target-aware helpers. After a RUA restart, verify the launch configuration and instance ID again.
+For a sole arm, the four native tools can start with just `RUA_API_URL`. For example, run `RUA_API_URL=http://127.0.0.1:18792 node src/index.ts` as the client’s stdio subprocess. For a two-arm server, add `RUA_ARMS=left,right` to select both or `RUA_ARM=right` to target one. Native single-arm observations may still include both arms.
+
+For the full simulator setup below, confirm that the endpoint belongs to the simulator server you launched with the pinned RUA configuration. Read its instance ID with `curl -fsS http://127.0.0.1:18792/instance`. The native session uses the endpoint and discovers available arms and cameras at startup. Set the confirmed instance ID and absolute configuration path for the target-aware checks in telemetry and trace inspection. After a RUA restart, verify the launch configuration and instance ID again.
 
 ```sh
 export RUA_API_URL='http://127.0.0.1:18792'
@@ -70,15 +72,21 @@ export RUA_SERVER_CONFIG="$PWD/.local/rua/examples/mujoco_sim/server.json"
 export RUA_CAMERAS='sim_overview,sim_wrist'
 ```
 
-Launch `node src/index.ts` from the MCP checkout as the client's stdio subprocess. The server exposes the native RUA SDK tools `observe_robot`, `preview_pose`, `run_job` and `stop`. The telemetry helper uses the configured profile, instance and controller to evaluate the target. `robot_status` reads the selected arm’s mode, revision and fault directly from RUA. With two configured cameras, `read_telemetry({})` returns measured arm feedback and both JPEGs. See the [tool contracts](docs/architecture.md#mcp-tools-and-their-rua-operations) and [telemetry fields](docs/architecture.md#read-only-telemetry).
+Launch `node src/index.ts` from the MCP checkout as the client's stdio subprocess. The local RUA server must be reachable before startup. Restart MCP after changing the available arms or cameras.
+
+- Omit `RUA_ARM` and `RUA_ARMS` to select the sole discovered arm, even when disabled. On a multi-arm deployment, select one arm with `RUA_ARM` or an ordered, comma-separated set with `RUA_ARMS`. Set only one of these variables. The first selection is the primary arm.
+- Omit `RUA_CAMERAS` or leave it empty to let the SDK use discovered cameras as optional views. Set it to a comma-separated list to require those cameras for native tool calls. The telemetry helper still requires both views and exactly two selected cameras.
+- `RUA_CONTROLLER` and `RUA_PROFILE` override discovered values for helper checks when set. The SDK uses the selected arm and camera configuration for tool execution.
+
+The server exposes the native RUA SDK tools `observe_robot`, `preview_pose`, `run_job` and `stop`. The telemetry helper uses the configured profile, instance and controller to evaluate the target. `robot_status` reads the primary arm’s mode, revision and fault directly from RUA. With two selected cameras, `read_telemetry({})` returns primary-arm feedback and both JPEGs. See the [tool contracts](docs/architecture.md#mcp-tools-and-their-rua-operations) and [telemetry fields](docs/architecture.md#read-only-telemetry).
 
 ### Run a job and read its result
 
-Call `run_job` with `purpose` and `steps`. The native tool waits for the RUA result. Read the SDK's returned text and any camera images. Verify the requested physical result with fresh measurements where needed. Earlier steps may have moved the arm even if a later step failed.
+Call `run_job` with `purpose` and `steps`. For one selected arm, use the SDK’s single-arm schema. For several selected arms, use the native named schema with an `arms` map in each step. In named scope, pass the target `arm` to `preview_pose` or `stop`. The native tool waits for the RUA result. Read the SDK's returned text and any camera images. Verify the requested physical result with fresh measurements where needed. Earlier steps may have moved the arm even if a later step failed.
 
 ### Stop a running job
 
-**Keep an operator-initiated native `stop` call accessible while `run_job` waits.** Use a second MCP client that can act independently of the model loop. Call `stop` for the configured arm, await its result, and confirm the reported stopped state against fresh controller feedback before sending more motion. Ending a client connection can leave accepted work running. This server exposes the tool over stdio. An operator UI has yet to be built.
+**Keep an operator-initiated native `stop` call accessible while `run_job` waits.** Use a second MCP client that can act independently of the model loop. Call `stop` for the intended arm, await its result, and confirm the reported stopped state against fresh controller feedback before sending more motion. Ending a client connection can leave accepted work running. This server exposes the tool over stdio. An operator UI has yet to be built.
 
 ### Recover a pending run
 
@@ -96,7 +104,7 @@ Download the Apple Silicon CLI archive `rua-macos-arm64.tar.gz` and its matching
 )
 ```
 
-With the default cube-free launcher running, confirm that port 18792 belongs to the fixture and its `/instance` ID matches `RUA_INSTANCE_ID`. From the MCP checkout, enable the simulated arm outside MCP and run the [motion smoke script](scripts/sim-smoke.ts). The script exercises native observation, preview, job execution and same-session camera history. It checks the inspection helpers and uses an independent MCP client to call native `stop` during an active job.
+With the default cube-free launcher running, confirm that port 18792 belongs to the fixture and its `/instance` ID matches `RUA_INSTANCE_ID`. From the MCP checkout, enable the simulated arm outside MCP and run the [motion smoke script](scripts/sim-smoke.ts). The operator client discovers the sole arm from the URL alone. The script exercises native observation, preview, job execution and same-session camera history. It checks the inspection helpers and uses an independent MCP client to call native `stop` during an active job.
 
 ```sh
 .local/bin/rua --server http://127.0.0.1:18792 enable arm

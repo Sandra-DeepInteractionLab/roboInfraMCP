@@ -151,11 +151,13 @@ function distance(a: number[], b: number[]) {
 }
 
 async function smoke() {
-  for (const caller of [client, operator]) {
-    await caller.connect(new StdioClientTransport({ command: process.execPath, args: ["src/index.ts"], cwd: root, env }));
-  }
+  const command = { command: process.execPath, args: ["src/index.ts"], cwd: root };
+  await client.connect(new StdioClientTransport({ ...command, env }));
+  // The operator discovers the sole arm from the same endpoint with no arm or camera settings.
+  await operator.connect(new StdioClientTransport({ ...command, env: { RUA_API_URL: env.RUA_API_URL } }));
   const { tools } = await client.listTools();
   assert.equal(tools.length, 9);
+  assert.deepEqual((await operator.listTools()).tools, tools);
   for (const name of ["robot_status", "list_cameras", "observe_robot", "preview_pose",
     "run_job", "inspect_run", "inspect_trace", "read_telemetry", "stop"]) {
     assert(tools.some(tool => tool.name === name), `Missing ${name}`);

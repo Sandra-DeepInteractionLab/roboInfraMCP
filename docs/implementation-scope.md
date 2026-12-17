@@ -5,7 +5,7 @@
 - **Branch and base** — `skills` from `observation` at `8169fac`.
 - **Outcome** — Help Qwen select the right `run_job` fields for arm motion, jaw control and combinations of the two.
 - **Original agreement** — 17 December 2026 design discussion. Keep the first iteration to two skills, retain perception in RobHarness and discuss delivery separately. The [proposed architecture](proposed-skill-architecture.md) defines component responsibilities and how the skills compose.
-- **Status** — N3 implements the four native RUA calls and supersedes parts of N1 and N2. N4 reduces the [additional tools](rua-native-audit.md#five-mcp-helpers) to five. The two skills and their delivery method remain proposals. Earlier evidence remains in the [v0.1 record](#v01-implementation-scope).
+- **Status** — N3 implements the four native RUA calls and supersedes parts of N1 and N2. N4 reduces the [additional tools](rua-native-audit.md#five-mcp-helpers) to five. N5 adds RUA inventory discovery and named-arm selection. The two skills and their delivery method remain proposals. Earlier evidence remains in the [v0.1 record](#v01-implementation-scope).
 
 ## MCP native job interface
 
@@ -68,7 +68,7 @@ S-O requires a separate RobHarness change. RobHarness at `3553b79` expects the o
 
 | ID | Planned check and evidence type | Revision and evidence | Result |
 | --- | --- | --- | --- |
-| N5 | Startup, SDK parity, helper regressions and both MuJoCo fixtures | Pending | Pending |
+| N5 | Startup, SDK parity, helper regressions and both MuJoCo fixtures | `c473f72` · Typecheck and all 18 offline tests passed. See simulation evidence below. | Passed for MCP startup and native parity. Concurrent lift refused by RUA. |
 | N4 | Tool discovery, removed call, direct status and inspection, concurrent operator stop in simulation. | `b7323d2` · See N4 evidence below | Passed for MCP |
 | N3 | SDK comparison, scripted stdio including failure and interruption, and simulator checks. | `2916d7b` · SDK parity tests and MuJoCo evidence below | Passed for MCP |
 | N2 | Test delayed completion, interrupted and uncertain runs, settlement and recovery through stdio. | `4bdabce` · Typecheck, 47 offline tests, 10.5-second long poll and direct MuJoCo check below | Passed for MCP |
@@ -80,6 +80,12 @@ S-O requires a separate RobHarness change. RobHarness at `3553b79` expects the o
 | S-O | Trace model and MCP calls for each skill and a combined job. Confirm that resolved jobs need no inspection call. Check observation revisions and run IDs across telemetry ticks. Exercise stale revisions and an unresolved run. Neither may lead to an unauthorized or duplicate submission. | Pending | Pending |
 
 Compare the same prompts and starting scenes with and without guidance. Record invalid requests, model calls, time to first motion, time to verified completion and false success claims. Keep unsuccessful runs and report hardware results separately.
+
+**N5 startup discovery.** On isolated MuJoCo servers, the normal stdio entry point exposed nine tools with native schemas for both single and named selections. Discovery worked before enablement. The single-arm [smoke test](../scripts/sim-smoke.ts) used ports 19792 and 19781 with the checkout root. Motion completed (`4cc61cba-c84d-470e-be1e-b835a0f359af`). A second client configured with only the URL discovered the same catalog and stopped the pending job (`0ea9355f-3669-491c-94cf-ae22dbaacd51`). Newer feedback showed holding.
+
+The stock `server-bimanual.json` and MuJoCo plant used ports 19892 and 19881. With `RUA_ARM=right`, status reported right and native observation included both arms. With `RUA_ARMS=left,right`, per-arm previews, stops, run and trace inspection worked. RUA completed a gripper job with one step per jaw (`6b25f8fa-c683-4b87-a556-f511e4d4b092`) and successive lifts (`01b33ef0-6c92-4c69-8aba-fe0399ed07f7`). Measured tool heights reached 158.4 mm for 160 mm goals. Job completion alone does not verify jaw opening.
+
+**Limits.** RUA required separate jaw steps. Concurrent lifts failed admission before execution with “The grouped path changed during clearance preparation”. The same refusal occurred through the SDK directly. MCP preserves the error and does not retry or split the job. Simultaneous motion and physical hardware remain unverified.
 
 **N4 minimal helpers.** Typecheck and all 15 offline tests passed. The [stdio smoke](../scripts/sim-smoke.ts) ran on the default cube-free MuJoCo scene using isolated ports 19792 and 19781 and the checkout root. One motion completed (`140fa8e7-91a2-4b23-a37a-34ba9113c777`). During the next motion a second client read `moving` and called native `stop` without a run ID. The waiting job, inspected run, trace and command outcome all reported `stopped` (`6c64f988-d1e2-42ec-81af-1a415e02bc19`). A newer arm sample showed `holding`. This verifies the MCP path in simulation only. The [operator control](../README.md#stop-a-running-job) remains an integration requirement.
 
