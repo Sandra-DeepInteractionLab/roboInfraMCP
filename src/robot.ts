@@ -130,6 +130,14 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
       : result;
   }
 
+  async function reportRun(run_id: string, run: JobRun, originalInstance: string, evidence: Data) {
+    if (run.id !== run_id || run.arms.length !== 1 || run.arms[0] !== arm ||
+        run.steps.some(step => step.some(entry => entry.arm !== arm))) return failure("run_mismatch", { run_id });
+    const result = await resolveInspection(run, originalInstance);
+    if (result.resolved) journal.finish(run_id);
+    return reply({ run_id, ...evidence, units, ...result });
+  }
+
   async function status() {
     const [target, current, available] = await Promise.all([
       identity(), state(), cameras.length ? cameraList() : [],
@@ -275,13 +283,12 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
       return failure("stale_observation");
     }
     const revision = saved?.revision ?? now.revision;
-    const submission = Promise.withResolvers<CallToolResult>();
+    const result = Promise.withResolvers<CallToolResult>();
     const wait = new AbortController();
     let dispatched: string | undefined;
 
-    // Keep the SDK's argument conversion, camera requirements and revision
-    // checks. Hand the run ID to MCP at admission instead of occupying a call
-    // until every step finishes. Aborting only the SDK wait leaves RUA in charge.
+    // The native tool calls handle.wait(). Return the validated run before
+    // optional image retrieval and model formatting can obscure its outcome.
     const connection: RuaClient = { ...client, async startJobExecution(job, purpose, capture, options) {
       const id = options?.operationId;
       const stillValid = () => !signal.aborted && checkedGeneration === generation &&
@@ -300,7 +307,7 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
           // pending until a durable rejection or terminal record is inspected.
           const refused = [400, 422].includes(error.status);
           if (refused) journal.finish(id);
-          submission.resolve(failure(refused ? "submission_refused" : "submission_unknown", {
+          result.resolve(failure(refused ? "submission_refused" : "submission_unknown", {
             operation_id: id, run_id: id, http_status: error.status,
             next: refused ? "inspect_trace(run_id), then check the job and observe again" : "inspect_run_or_trace",
           }));
@@ -313,14 +320,24 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
         if (!dispatched) await reservation.withdrawUnsent();
       });
       if (handle.id !== id) throw new Error("Run ID mismatch");
-      submission.resolve(reply({ status: "accepted", operation_id: id, run_id: id }));
-      return handle;
+      return { ...handle, async wait(options) {
+        try {
+          const run = await handle.wait(options);
+          result.resolve(await reportRun(id, run, now.instance_id, { operation_id: id, status: run.phase.state, run }));
+          return run;
+        } catch (error) {
+          result.resolve(failure("wait_failed", {
+            operation_id: id, run_id: id, resolved: false, next: "inspect_run_or_trace",
+          }));
+          throw error;
+        }
+      } };
     } };
     const view = createRobotTools({ connection, arm, cameras, signal: AbortSignal.any([signal, wait.signal]) });
     try {
       const execution = view.execute([{ id: request, name: "run_job", arguments: args }],
         { [arm]: revision });
-      return await Promise.race([submission.promise, execution.then(() => dispatched
+      return await Promise.race([result.promise, execution.then(() => dispatched
         ? failure("submission_unknown", { operation_id: dispatched, run_id: dispatched })
         : failure("job_not_submitted", { pending_run_id: journal.pending() }))]);
     } finally {
@@ -373,12 +390,7 @@ export function robot(config: Config, permitJob: ReturnType<typeof restrictTrans
         return reply({ run_id, trace, units, outcome: "refused", resolved: true });
       }
       const run = trace?.run ?? await client.inspectRun(run_id);
-      if (run.id !== run_id || run.arms.length !== 1 || run.arms[0] !== arm ||
-          run.steps.some(step => step.some(entry => entry.arm !== arm))) return failure("run_mismatch");
-      const evidence = trace ? { run_id, trace, units } : { run_id, run, units };
-      const result = await resolveInspection(run, originalInstance);
-      if (result.resolved) journal.finish(run_id);
-      return reply({ ...evidence, ...result });
+      return await reportRun(run_id, run, originalInstance, trace ? { trace } : { run });
     } catch (error) {
       // Never retry the failing journal read just to format an error.
       const details: Data = { tool: name, ...peer };

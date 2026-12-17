@@ -30,6 +30,7 @@ export async function fixture(t: TestContext, deployment = "simulator") {
   const config = {
     arm, jpeg, overview: false, jointNames: ["a","b","c","d","e"], instance: crypto.randomUUID(), profile: "test-profile", live: true, camera: true, redirect: false,
     dropControl: undefined as (() => void) | undefined,
+    wait: "complete" as "complete" | "hold" | "fail" | "uncertain", emptyPolls: 0,
     instancesUntilPause: 0, truncate: false, expired: false, traceInstance: "", traceArm: "", traceRunId: "",
     controller: "main", staleCamera: false, nullCapture: false, bounds: undefined as number[] | undefined, refusal: 0, hold: false, drop: false, timeout: false,
   };
@@ -38,6 +39,8 @@ export async function fixture(t: TestContext, deployment = "simulator") {
     description: null, jaw_closing_axis: "x", joint_names: config.jointNames, max_joint_speed: 1,
     robot: config.profile, surface_guard: null,
   });
+  const waiting = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<JobRun["phase"]>();
   const submitted = Promise.withResolvers<void>();
   const paused = Promise.withResolvers<void>();
   const resume = Promise.withResolvers<boolean>();
@@ -114,6 +117,17 @@ export async function fixture(t: TestContext, deployment = "simulator") {
       if (config.hold) { held = res; return; }
       return answer(run.id);
     }
+    if (run && url === "/job-runs/" + run.id + "/completion") {
+      assert.equal(req.method, "GET");
+      if (config.emptyPolls > 0) { config.emptyPolls--; return answer(null); }
+      waiting.resolve();
+      if (config.wait === "fail") return res.destroy();
+      if (config.wait === "hold") run.phase = await finish.promise;
+      else if (config.wait === "uncertain") {
+        run.phase = { state: "stopped", failure: { stage: "admission_unknown", detail: "lost", step: 0 } };
+      } else run.phase = { state: "completed" };
+      return answer(run);
+    }
     if (run && url === "/job-runs/" + run.id) {
       if (config.expired) { res.writeHead(404); return res.end(); }
       return answer(run);
@@ -166,6 +180,7 @@ export async function fixture(t: TestContext, deployment = "simulator") {
     rmSync(root, { recursive: true, force: true });
   });
   return {
+    waiting: waiting.promise, finish: finish.resolve,
     env, paused: paused.promise, resume: (succeed = true) => resume.resolve(succeed),
     connect, config, submitted: submitted.promise, release: () => held?.end(JSON.stringify(run.id)),
     requests, jobs, run: () => run,

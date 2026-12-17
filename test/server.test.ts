@@ -31,7 +31,12 @@ test("native job arguments submit without an observation and carry the preflight
   await call("run_job", { ...job(), observation_id: crypto.randomUUID() }, true);
   assert.equal(f.jobs.length, 0);
   f.config.arm.revision = 11;
-  assert.equal((await call("run_job", job())).data.status, "accepted");
+  const { data } = await call("run_job", job());
+  assert.equal(data.status, "completed");
+  assert.equal(data.outcome, "completed");
+  assert.equal(data.resolved, true);
+  assert.deepEqual(data.run, f.run());
+  assert.equal((await call("robot_status")).data.pending_run_id, null);
   assert.deepEqual(f.jobs[0].expected_revisions, { arm: 11 });
   assert(!f.requests.includes("/observations"));
 });
@@ -59,10 +64,12 @@ test("stdio tools, observations, preview and SDK job admission, cancellation and
   await call("run_job", { ...job(), steps: [{ gripper_opening: 2 }] }, true);
   await call("stop", { arm: "other" }, true);
   assert.equal(f.jobs.length, 0);
-  const receipt = (await call("run_job", job())).data;
-  const run_id = receipt.run_id;
-  assert.equal(receipt.status, "accepted");
-  assert.equal(receipt.operation_id, run_id);
+  f.config.wait = "hold";
+  f.config.emptyPolls = 1;
+  const pending = call("run_job", job());
+  await Promise.race([f.waiting, pending.then(() => assert.fail("returned before completion"))]);
+  const run_id = (await call("robot_status")).data.pending_run_id;
+  assert.equal(f.requests.filter(p => p.endsWith("/completion")).length, 2);
   assert.equal(f.jobs.length, 1);
   const [request] = f.jobs;
   assert.deepEqual(request.expected_revisions, { arm: 7 });
@@ -74,7 +81,12 @@ test("stdio tools, observations, preview and SDK job admission, cancellation and
   assert.equal((await call("inspect_run", { run_id })).data.outcome, "running");
   assert.equal((await call("cancel_run", { run_id })).data.status, "requested");
   assert.equal((await call("robot_status")).data.pending_run_id, run_id);
-  f.run().phase = { state: "canceled", step: 0 };
+  f.finish({ state: "canceled", step: 0 });
+  const receipt = (await pending).data;
+  assert.equal(receipt.outcome, "canceled");
+  assert.equal(receipt.run_id, run_id);
+  assert.equal(receipt.operation_id, run_id);
+  assert.equal((await call("robot_status")).data.pending_run_id, null);
   assert.equal((await call("inspect_run", { run_id })).data.outcome, "canceled");
   assert.equal((await call("robot_status")).data.pending_run_id, null);
   const trace = await call("inspect_trace", { run_id });
@@ -87,6 +99,40 @@ test("stdio tools, observations, preview and SDK job admission, cancellation and
   assert.equal(history.data.observation_id, undefined);
   assert.equal(history.content[1].type, "image");
   assert(!JSON.stringify(history.data).includes(f.config.jpeg));
+  assert.equal(f.jobs.length, 1);
+});
+
+test("stop during the native wait returns the stopped run without replay", async t => {
+  const f = await fixture(t);
+  f.config.wait = "hold";
+  const { call } = await f.connect();
+  const pending = call("run_job", job());
+  await Promise.race([f.waiting, pending.then(() => assert.fail("returned before completion"))]);
+  const run_id = (await call("robot_status")).data.pending_run_id;
+  assert.equal((await call("stop")).data.status, "requested");
+  f.finish({ state: "stopped", failure: { stage: "authority", step: 0, detail: "authority changed" } });
+  const { data } = await pending;
+  assert.equal(data.run_id, run_id);
+  assert.equal(data.status, "stopped");
+  assert.equal(data.outcome, "uncertain");
+  assert.equal(data.resolved, false);
+  assert.equal((await call("robot_status")).data.pending_run_id, run_id);
+  assert.equal(f.jobs.length, 1);
+});
+
+test("failed native wait keeps the accepted run available for recovery without replay", async t => {
+  const f = await fixture(t);
+  f.config.wait = "fail";
+  const { call } = await f.connect();
+  const { data } = await call("run_job", job(), true);
+  assert.equal(data.error, "wait_failed");
+  assert.equal(data.run_id, f.run().id);
+  assert.equal(data.resolved, false);
+  assert.equal((await call("robot_status")).data.pending_run_id, data.run_id);
+  await call("run_job", job(), true);
+  f.run().phase = { state: "completed" };
+  assert.equal((await call("inspect_run", { run_id: data.run_id })).data.resolved, true);
+  assert.equal((await call("robot_status")).data.pending_run_id, null);
   assert.equal(f.jobs.length, 1);
 });
 
@@ -208,7 +254,8 @@ test("wrong profile blocks status, simulator freshness fallback, admission and c
   assert.match(JSON.stringify(observed.cameras), /"freshness_source":null/);
   f.config.profile = original;
   assert.deepEqual((await call("observe_robot")).data.blockers, []);
-  const { run_id } = (await call("run_job", job())).data;
+  f.config.wait = "fail";
+  const { run_id } = (await call("run_job", job(), true)).data;
   f.config.profile = "wrong";
   assert.equal((await call("stop", {}, true)).data.error, "target_unverified");
   assert.equal((await call("cancel_run", { run_id }, true)).data.error, "target_unverified");
@@ -236,11 +283,13 @@ test("gripper units and unknown terminal outcome on scripted hardware", async t 
   const f = await fixture(t, "hardware");
   const { call } = await f.connect();
   assert.deepEqual((await call("observe_robot")).data.blockers, []);
-  const { run_id } = (await call("run_job", {
+  f.config.wait = "uncertain";
+  const { run_id, outcome, resolved } = (await call("run_job", {
     purpose: "test", steps: [{ gripper_opening: 0.45 }],
   })).data;
+  assert.equal(outcome, "uncertain");
+  assert.equal(resolved, false);
   assert.deepEqual(f.run().requested_steps[0].arms.arm, { kind: "gripper", gripper_opening: 0.45 });
-  f.run().phase = { state: "stopped", failure: { stage: "admission_unknown", detail: "lost", step: 0 } };
   const inspected = (await call("inspect_run", { run_id })).data;
   assert.equal(inspected.outcome, "uncertain");
   assert.equal(inspected.resolved, false);
@@ -252,6 +301,7 @@ test("two MCP processes sharing a journal can only submit one pending run", asyn
   const f = await fixture(t);
   const clients = await Promise.all([f.connect(), f.connect()]);
   await Promise.all(clients.map(c => c.call("observe_robot")));
+  f.config.wait = "uncertain";
   const results = await Promise.all(clients.map(async c => {
     const args = job();
     return c.client.callTool({ name: "run_job", arguments: args });
@@ -264,7 +314,8 @@ for (const inspect of ["inspect_run", "inspect_trace"]) test(inspect + " require
   const field = inspect === "inspect_run" ? "run" : "trace";
   const f = await fixture(t);
   const { call } = await f.connect();
-  const { run_id } = (await call("run_job", job())).data;
+  f.config.wait = "fail";
+  const { run_id } = (await call("run_job", job(), true)).data;
   const run = f.run();
   const arm = f.config.arm;
   const finished = String(BigInt(Date.now() - 100) * 1_000_000n);
@@ -382,7 +433,8 @@ test("rejection evidence from a different instance cannot clear a pending operat
 test("only a matching conclusive durable trace can reconcile an expired live run", async t => {
   const f = await fixture(t);
   const { call } = await f.connect();
-  const { run_id } = (await call("run_job", job())).data;
+  f.config.wait = "fail";
+  const { run_id } = (await call("run_job", job(), true)).data;
   f.config.expired = true;
   await call("inspect_run", { run_id }, true);
   f.run().phase = { state: "stopped", failure: { stage: "admission_unknown", step: 0, detail: "unknown" } };
@@ -482,7 +534,8 @@ for (const action of ["stop", "cancel_run"]) {
     const f = await fixture(t);
     const { call } = await f.connect();
     assert.deepEqual((await call("observe_robot")).data.blockers, []);
-    const { run_id } = (await call("run_job", job())).data;
+    f.config.wait = "fail";
+    const { run_id } = (await call("run_job", job(), true)).data;
     const db = new DatabaseSync(join(f.env.RUA_STATE_DIR, "runs.sqlite"));
     try {
       db.exec("BEGIN IMMEDIATE");
@@ -552,7 +605,8 @@ test("exclusive journal lock blocks cancellation safely and leaves verified stop
   const f = await fixture(t);
   const { call } = await f.connect();
   assert.deepEqual((await call("observe_robot")).data.blockers, []);
-  const { run_id } = (await call("run_job", job())).data;
+  f.config.wait = "fail";
+  const { run_id } = (await call("run_job", job(), true)).data;
   const db = new DatabaseSync(join(f.env.RUA_STATE_DIR, "runs.sqlite"));
   try {
     db.exec("BEGIN EXCLUSIVE");
@@ -580,7 +634,8 @@ for (const tool of ["stop", "cancel_run"]) {
       const { call } = await f.connect();
       await call("stop");
       assert.deepEqual((await call("observe_robot")).data.blockers, []);
-      const { run_id } = (await call("run_job", job())).data;
+      f.config.wait = "fail";
+      const { run_id } = (await call("run_job", job(), true)).data;
       blockMarker(f.env.RUA_STATE_DIR);
       const db = new DatabaseSync(join(f.env.RUA_STATE_DIR, "runs.sqlite"));
       const args = tool === "cancel_run" ? { run_id } : {};

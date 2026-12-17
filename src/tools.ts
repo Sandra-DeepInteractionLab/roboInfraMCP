@@ -16,7 +16,7 @@ export const tools: Tool[] = [
     annotations: { readOnlyHint: true } },
   helper("list_cameras", "List local RUA cameras and their availability."),
   ...createRobotToolCatalog().tools.map(({ name, description, parameters }): Tool => {
-    if (name === "run_job") description = "Returns a run_id on acceptance. Call inspect_run to verify completion. " + description;
+    if (name === "run_job") description = "Waits for the run outcome. Use inspect_run for unresolved runs. " + description;
     return { name, description, inputSchema: parameters as Tool["inputSchema"] };
   }),
   helper("inspect_run", "Read a submitted run and reconcile a terminal outcome before moving again.", true),

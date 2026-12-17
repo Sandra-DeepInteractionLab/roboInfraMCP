@@ -122,20 +122,40 @@ async function exercise(initial: Awaited<ReturnType<typeof observe>>, position_m
   assert.equal(before.commandId, initial.commandId, "Command issued during preview");
   assert(distance(initial.position, before.position) < 0.005, "Tool moved during preview");
   const goal = { position_mm, orientation: { quaternion: outcome.pose.quaternion } };
-  const { data } = await call("run_job", {
+  const pending = call("run_job", {
     purpose: `MuJoCo smoke test for ${expected}`,
     steps: [{ goal, max_joint_speed_degrees_per_second }],
   });
-  assert.equal(data.status, "accepted");
-  const run_id = z.uuid().parse(data.run_id);
-  assert.equal(data.operation_id, run_id);
-  log({ run_id, operation_id: data.operation_id, expected, goal, max_joint_speed_degrees_per_second });
+  let interruptedId: string | undefined;
   if (expected !== "completed") {
-    await inspect(run_id, "running");
-    const response = expected === "canceled" ? await call("cancel_run", { run_id }) : await call("stop");
-    assert.equal(response.data.status, "requested");
+    // The journal reserves an ID before admission. Confirm the run is live
+    // before interrupting while run_job is still awaiting its outcome.
+    const ended = pending.then(() => { throw new Error("Run ended before interruption"); });
+    const deadline = performance.now() + 30_000;
+    while (performance.now() < deadline) {
+      await Promise.race([delay(75), ended]);
+      const { data } = await call("robot_status");
+      if (!data.pending_run_id) continue;
+      const run_id = z.uuid().parse(data.pending_run_id);
+      if (data.mode === "holding") continue;
+      await inspect(run_id, "running");
+      interruptedId = run_id;
+      const response = expected === "canceled" ? await call("cancel_run", { run_id }) : await call("stop");
+      assert.equal(response.data.status, "requested");
+      break;
+    }
+    assert(interruptedId, "Timed out waiting to interrupt the active run");
   }
-  const run = await inspect(run_id, expected);
+  const { data } = await pending;
+  const run_id = z.uuid().parse(data.run_id);
+  if (interruptedId) assert.equal(run_id, interruptedId);
+  assert.equal(data.operation_id, run_id);
+  assert.equal(data.status, expected);
+  const run = jobRunSchema.parse(data.run);
+  assert.equal(run.id, run_id);
+  assert.equal(run.phase.state, expected);
+  if (!data.resolved) await inspect(run_id, expected);
+  log({ run_id, operation_id: data.operation_id, expected, goal, max_joint_speed_degrees_per_second });
   const trace = executionTraceSchema.parse((await call("inspect_trace", { run_id })).data.trace);
   assert.equal(trace.run_id, run_id);
   assert.equal(trace.server_instance_id, env.RUA_INSTANCE_ID);

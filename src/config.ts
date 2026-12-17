@@ -47,7 +47,11 @@ export function restrictTransport(config: Config) {
     const url = new URL(input instanceof Request ? input.url : input);
     if (url.origin !== config.origin) throw new Error("Foreign RUA origin");
     const abort = init?.signal ?? (input instanceof Request ? input.signal : undefined);
-    const deadline = AbortSignal.timeout(10_000);
+    // A native completion GET can long-poll for 20s. Let the SDK apply its
+    // own per-poll timeout and preserve cancellation through the caller signal.
+    const completion = (init?.method ?? (input instanceof Request ? input.method : "GET")) === "GET" &&
+      /^\/job-runs\/[^/]+\/completion$/.test(url.pathname);
+    const deadline = completion ? undefined : AbortSignal.timeout(10_000);
     try {
       // The SDK reads /instance asynchronously between preflight and POST.
       // Check the actual wire request at the last synchronous point before
@@ -65,7 +69,7 @@ export function restrictTransport(config: Config) {
       }
       const response = await send(input, {
         ...init, redirect: "error",
-        signal: abort ? AbortSignal.any([deadline, abort]) : deadline,
+        signal: abort && deadline ? AbortSignal.any([deadline, abort]) : deadline ?? abort,
       });
       // The SDK itself reads /instance immediately before submitting. Fence
       // that second read too, in case RUA restarted after our preflight.

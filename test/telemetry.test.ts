@@ -57,6 +57,7 @@ test("successful and failed background reads leave the observed revision intact"
   await call("read_telemetry", {}, true);
   config.staleCamera = false;
   const job = { purpose: "test", steps: [{ gripper_opening: 0.5 }] };
+  config.wait = "hold";
   config.instancesUntilPause = 1;
   const submitted = call("run_job", job);
   await f.paused;
@@ -65,12 +66,13 @@ test("successful and failed background reads leave the observed revision intact"
     assert.equal(data.observation_id, undefined);
     assert.equal((data.status as { ready: boolean }).ready, true);
   } finally { f.resume(); }
-  const receipt = await submitted;
-  assert.equal(receipt.data.status, "accepted");
+  await f.waiting;
   const { status } = (await call("read_telemetry")).data;
-  assert.equal((status as { pending_run_id: string }).pending_run_id, receipt.data.run_id);
+  assert.equal((status as { pending_run_id: string }).pending_run_id, f.run().id);
   await call("run_job", job, true);
   assert.equal(f.jobs.length, 1);
+  f.finish({ state: "completed" });
+  assert.equal((await submitted).data.status, "completed");
 });
 
 test("telemetry cannot silently advance a previously observed revision", async t => {
@@ -78,14 +80,10 @@ test("telemetry cannot silently advance a previously observed revision", async t
   const { call, config } = f;
   const job = { purpose: "test", steps: [{ gripper_opening: 0.5 }] };
   await call("observe_robot");
-  const first = await call("run_job", job);
-  f.run().phase = { state: "completed" };
-  await call("inspect_run", { run_id: first.data.run_id });
+  assert.equal((await call("run_job", job)).data.resolved, true);
   // The fixture holds revision and last command fixed. Reuse remains valid
   // until the controller changes, even across separate resolved jobs.
-  const second = await call("run_job", job);
-  f.run().phase = { state: "completed" };
-  await call("inspect_run", { run_id: second.data.run_id });
+  assert.equal((await call("run_job", job)).data.resolved, true);
   config.arm.revision++;
   await call("read_telemetry");
   assert.equal((await call("run_job", job, true)).data.error, "stale_observation");
