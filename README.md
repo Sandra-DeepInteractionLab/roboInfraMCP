@@ -84,6 +84,12 @@ The server exposes the native RUA SDK tools `observe_robot`, `preview_pose`, `ru
 
 Call `run_job` with `purpose` and `steps`. For one selected arm, use the SDK’s single-arm schema. For several selected arms, use the native named schema with an `arms` map in each step. In named scope, pass the target `arm` to `preview_pose` or `stop`. The native tool waits for the RUA result. Read the SDK's returned text and any camera images. Verify the requested physical result with fresh measurements where needed. Earlier steps may have moved the arm even if a later step failed.
 
+### Known limitation with simultaneous arm motion
+
+In the two-arm MuJoCo scene, each lift passed its own pose preview. RUA rejected the combined step before either arm moved with `invalid_target` and “The grouped path changed during clearance preparation”. The direct RUA SDK returned the same error. MCP passes it through without retrying or splitting the job.
+
+If the task allows sequential motion, place each arm’s lift in a separate step. That sequence completed in [the simulator checks](docs/implementation-scope.md#verification). RUA also requires a separate step for each jaw command. Tasks that require synchronized motion remain unverified.
+
 ### Stop a running job
 
 **Keep an operator-initiated native `stop` call accessible while `run_job` waits.** Use a second MCP client that can act independently of the model loop. Call `stop` for the intended arm, await its result, and confirm the reported stopped state against fresh controller feedback before sending more motion. Ending a client connection can leave accepted work running. This server exposes the tool over stdio. An operator UI has yet to be built.
