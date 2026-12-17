@@ -60,6 +60,7 @@ export async function fixture(t: TestContext, deployment = "simulator") {
       return;
     }
     if (url === "/v1/arms") return answer([{ id: "arm", controller_id: config.controller }]);
+    if (url === "/v1/arms/arm/state") return answer(state().arms[0]);
     if (url === "/state") return answer(state());
     if (url === "/cameras") return answer([{ name: "wrist", available: config.camera },
       ...(config.overview ? [{ name: "overview", available: true }] : [])]);
@@ -113,7 +114,6 @@ export async function fixture(t: TestContext, deployment = "simulator") {
     if (run && url === "/job-runs/" + run.id) {
       return answer(run);
     }
-    if (run && url === "/job-runs/" + run.id + "/cancel") return res.end();
     if (run && url === "/job-runs/" + run.id + "/images") return answer({
       expires_in_seconds: 42, missed_samples: 1, truncated: false, images: [
         { boundary: "end", camera: "wrist", elapsed_seconds: 1,

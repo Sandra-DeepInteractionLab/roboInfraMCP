@@ -27,6 +27,13 @@ test("stdio exposes SDK default tools and preserves native model output", async 
 
   assert.equal(client.getServerVersion()?.version, metadata.version);
   const catalog = (await client.listTools()).tools;
+  assert.deepEqual(catalog.map(tool => tool.name).sort(), [
+    "inspect_run", "inspect_trace", "list_cameras", "observe_robot", "preview_pose",
+    "read_telemetry", "robot_status", "run_job", "stop",
+  ]);
+  const before = f.requests.length;
+  assert.equal((await call("cancel_run", { run_id: crypto.randomUUID() }, true)).data.error, "invalid_tool_or_arguments");
+  assert.equal(f.requests.length, before);
   for (const { name, description, parameters } of sdk.tools) {
     assert.deepEqual(catalog.find(tool => tool.name === name), { name, description, inputSchema: parameters });
   }
@@ -100,36 +107,39 @@ test("SDK execution failure keeps native error text and interruption flag", asyn
   assert.equal(f.jobs.length, 1);
 });
 
-test("helpers inspect and cancel a running job only for the configured arm", async t => {
+test("robot_status reads only the configured arm and returns its four fields", async t => {
+  const f = await fixture(t);
+  const { call } = await f.connect();
+  for (const fault of [null, "fault"]) {
+    f.config.arm.fault = fault;
+    const before = f.requests.length;
+    assert.deepEqual((await call("robot_status")).data, { arm: "arm", mode: "holding", revision: 7, fault });
+    assert.deepEqual(f.requests.slice(before), ["/v1/arms/arm/state"]);
+  }
+});
+
+test("helpers inspect a running job only for the configured arm", async t => {
   const f = await fixture(t);
   const { call } = await f.connect();
   const other = await f.connect({ RUA_ARM: "other" });
   assert.deepEqual((await call("list_cameras")).data.cameras, [{ name: "wrist", available: true }]);
-  assert.equal((await call("robot_status")).data.ready, true);
   f.config.wait = "hold";
   const pending = call("run_job", job(), true);
   await Promise.race([f.waiting, pending.then(() => assert.fail("returned before completion"))]);
   const run_id = f.run().id;
-  for (const name of ["inspect_run", "inspect_trace", "cancel_run"]) {
+  for (const name of ["inspect_run", "inspect_trace"]) {
     assert.equal((await other.call(name, { run_id }, true)).data.error, "run_mismatch");
   }
-  assert(!f.requests.some(path => path.endsWith("/cancel")));
-  assert.equal((await call("inspect_run", { run_id })).data.outcome, "running");
-  f.config.profile = "wrong";
-  assert.equal((await call("cancel_run", { run_id }, true)).data.error, "target_unverified");
-  f.config.profile = f.env.RUA_PROFILE;
+  assert.deepEqual((await call("inspect_run", { run_id })).data, { run: f.run() });
   for (const key of ["traceArm", "traceRunId", "traceInstance"] as const) {
     f.config[key] = crypto.randomUUID();
     const result = await call("inspect_trace", { run_id }, true);
     assert.equal(result.data.error, key === "traceInstance" ? "trace_mismatch" : "run_mismatch");
     f.config[key] = "";
   }
-  assert.equal((await call("cancel_run", { run_id })).data.status, "requested");
   f.finish({ state: "canceled", step: 0 });
   await pending;
   assert.equal((await call("inspect_trace", { run_id })).data.outcome, "canceled");
-  assert.equal((await call("cancel_run", { run_id }, true)).data.error, "run_not_pending");
-  assert.equal(f.requests.filter(path => path.endsWith("/cancel")).length, 1);
 });
 
 test("trace without a run must describe the configured arm", async t => {
@@ -143,8 +153,7 @@ test("trace without a run must describe the configured arm", async t => {
   assert.equal((await call("inspect_trace", { run_id })).data.outcome, "refused");
 });
 
-for (const inspect of ["inspect_run", "inspect_trace"]) test(inspect + " requires measured authority stop evidence", async t => {
-  const field = inspect === "inspect_run" ? "run" : "trace";
+test("inspect_trace requires measured authority stop evidence", async t => {
   const f = await fixture(t);
   const { call } = await f.connect();
   await call("run_job", job());
@@ -163,8 +172,8 @@ for (const inspect of ["inspect_run", "inspect_trace"]) test(inspect + " require
   run.phase = { state: "stopped", failure: { stage: "authority", step: 0, detail: "authority changed" } };
   run.steps = [[{ arm: "arm", record: move }]];
   async function unresolved() {
-    const { data: inspected, content } = await call(inspect, { run_id });
-    assert.deepEqual(Object.keys(inspected), ["run_id", field, "units", "outcome", "resolved"]);
+    const { data: inspected, content } = await call("inspect_trace", { run_id });
+    assert.deepEqual(Object.keys(inspected), ["run_id", "trace", "units", "outcome", "resolved"]);
     assert.deepEqual(content, [{ type: "text", text: JSON.stringify(inspected) }]);
     assert.equal(inspected.outcome, "uncertain");
     assert.equal(inspected.resolved, false);
@@ -195,17 +204,19 @@ for (const inspect of ["inspect_run", "inspect_trace"]) test(inspect + " require
   f.config.instance = crypto.randomUUID();
   f.config.traceInstance = original; // Durable evidence belongs to the previous controller.
   const replacement = await f.connect({ RUA_INSTANCE_ID: f.config.instance });
-  if (inspect === "inspect_trace") {
-    assert.equal((await replacement.call(inspect, { run_id }, true)).data.error, "trace_mismatch");
-  } else assert.equal((await replacement.call(inspect, { run_id })).data.resolved, false);
+  assert.equal((await replacement.call("inspect_trace", { run_id }, true)).data.error, "trace_mismatch");
   f.config.instance = original;
-  const { data: inspected, content } = await call(inspect, { run_id });
-  assert.deepEqual(Object.keys(inspected), ["run_id", field, "units", "sdk_outcome", "outcome", "resolved", "reconciliation"]);
+  const { data: inspected, content } = await call("inspect_trace", { run_id });
+  assert.deepEqual(Object.keys(inspected), ["run_id", "trace", "units", "sdk_outcome", "outcome", "resolved", "reconciliation"]);
   assert.deepEqual(content, [{ type: "text", text: JSON.stringify(inspected) }]);
   assert.equal(inspected.outcome, "stopped");
   assert.equal(inspected.sdk_outcome, "uncertain");
   assert.equal(inspected.resolved, true);
   assert.match(JSON.stringify(inspected.reconciliation), /issued/);
-  assert.equal((await call("robot_status")).data.pending_run_id, null);
+  const before = f.requests.length;
+  const raw = await call("inspect_run", { run_id });
+  assert.deepEqual(raw.data, { run });
+  assert.deepEqual(raw.content, [{ type: "text", text: JSON.stringify(raw.data) }]);
+  assert.deepEqual(f.requests.slice(before), ["/job-runs/" + run_id]);
   assert.equal(f.jobs.length, 1);
 });

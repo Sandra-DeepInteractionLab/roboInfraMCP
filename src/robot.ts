@@ -92,7 +92,7 @@ export function robot(config: Config) {
 
   // An authority change alone is inconclusive. Reconcile only a measured
   // stop of one move with a newer idle sample from the original controller.
-  async function confirmedStop(run: JobRun, originalInstance: string | undefined) {
+  async function confirmedStop(run: JobRun, originalInstance: string) {
     if (run.phase.state !== "stopped" || run.phase.failure.stage !== "authority" ||
         originalInstance !== config.instance || run.phase.failure.step !== run.steps.length - 1) return;
     if (!run.steps.every((step, index) => step.length > 0 && step.every(entry =>
@@ -116,32 +116,13 @@ export function robot(config: Config) {
     return { command_id, finished_unix_nano: finished, sampled_unix_nano: live.sampled_unix_nano, mode: live.mode };
   }
 
-  async function resolveInspection(run: JobRun, originalInstance: string | undefined) {
+  async function resolveInspection(run: JobRun, originalInstance: string) {
     const result = finishState(run);
     if (result.outcome !== "uncertain") return result;
-    // A retained run can predate this controller. Only the server trace
-    // identifies its original instance after an MCP restart.
-    if (!originalInstance && run.phase.state === "stopped" && run.phase.failure.stage === "authority") {
-      const trace = await client.inspectExecutionTrace(run.id).catch(() => undefined);
-      if (trace?.run_id === run.id && trace.run && !trace.rejection && matchesRun(trace.run, run.id)) {
-        originalInstance = trace.server_instance_id;
-      }
-    }
     const reconciliation = await confirmedStop(run, originalInstance);
     return reconciliation
       ? { sdk_outcome: result.outcome, outcome: "stopped", resolved: true, reconciliation }
       : result;
-  }
-
-  async function status() {
-    const [target, current, available] = await Promise.all([
-      identity(), state(), cameras.length ? cameraList() : [],
-    ]);
-    const live = selected(current);
-    const blockers = readiness(current, live);
-    if (!target.matches(current)) blockers.push("target_unverified");
-    if (cameras.some(name => !available.some(c => c.name === name && c.available))) blockers.push("camera_unavailable");
-    return statusFields(target.id, current, live, blockers);
   }
 
   function statusFields(instanceId: string, current: RobotState, live: ArmState | undefined, blockers: string[]) {
@@ -212,31 +193,30 @@ export function robot(config: Config) {
     }
     if (!validHelper(name, args)) return failure("invalid_tool_or_arguments");
     try {
-      if (name === "robot_status") return reply(await status());
+      if (name === "robot_status") {
+        const { arm: id, mode, revision, fault } = await client.getArmState(arm);
+        return reply({ arm: id, mode, revision, fault });
+      }
       if (name === "list_cameras") return reply({ cameras: await cameraList() });
       if (name === "read_telemetry") return await telemetry(signal);
 
       const run_id = String(args.run_id);
-      const trace = name === "inspect_trace" ? await client.inspectExecutionTrace(run_id) : undefined;
-      if (trace && (trace.run_id !== run_id || trace.server_instance_id !== config.instance ||
-          (trace.rejection && trace.run))) return failure("trace_mismatch");
-      if (trace && !trace.run) {
+      if (name === "inspect_run") {
+        const run = await client.inspectRun(run_id);
+        return matchesRun(run, run_id) ? reply({ run }) : failure("run_mismatch");
+      }
+      const trace = await client.inspectExecutionTrace(run_id);
+      if (trace.run_id !== run_id || trace.server_instance_id !== config.instance ||
+          (trace.rejection && trace.run)) return failure("trace_mismatch");
+      if (!trace.run) {
         const source = trace.submission.request;
         if (source.kind !== "source" || !source.job.steps.length || source.job.steps.some(step =>
           Object.keys(step.arms).length !== 1 || !Object.hasOwn(step.arms, arm))) return failure("trace_mismatch");
         if (!trace.rejection) return reply({ run_id, trace, units, resolved: false });
         return reply({ run_id, trace, units, outcome: "refused", resolved: true });
       }
-      const run = trace?.run ?? await client.inspectRun(run_id);
-      if (!matchesRun(run, run_id)) return failure("run_mismatch");
-      if (name === "cancel_run") {
-        if (!(await controlTarget())) return failure("target_unverified");
-        if (["completed", "stopped", "canceled"].includes(run.phase.state)) return failure("run_not_pending");
-        await client.cancelJobRun(run_id);
-        return reply({ status: "requested", run_id });
-      }
-      const evidence = trace ? { trace } : { run };
-      return reply({ run_id, ...evidence, units, ...await resolveInspection(run, trace?.server_instance_id) });
+      if (!matchesRun(trace.run, run_id)) return failure("run_mismatch");
+      return reply({ run_id, trace, units, ...await resolveInspection(trace.run, trace.server_instance_id) });
     } catch {
       return failure("rua_request_failed", { tool: name, run_id: args.run_id });
     }

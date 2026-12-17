@@ -11,12 +11,11 @@ function helper(name: string, description: string, run = false): Tool {
 }
 
 export const helpers: Tool[] = [
-  helper("robot_status", "Read the configured target and motion blockers."),
+  helper("robot_status", "Read the configured arm’s mode, revision and fault."),
   { ...helper("read_telemetry", "Read current arm feedback and both configured views without issuing a command."),
     annotations: { readOnlyHint: true } },
   helper("list_cameras", "List local RUA cameras and their availability."),
-  helper("inspect_run", "Read a submitted run and reconcile a terminal outcome before moving again.", true),
-  helper("cancel_run", "Request cancellation by run ID. Inspect the run to confirm the outcome.", true),
+  helper("inspect_run", "Read the native RUA run for the configured arm.", true),
   helper("inspect_trace", "Read the durable execution trace for a submitted run.", true),
 ];
 

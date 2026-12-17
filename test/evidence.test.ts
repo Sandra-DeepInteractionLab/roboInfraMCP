@@ -6,7 +6,8 @@ import { fixture } from "./fixture.ts";
 
 test("helper readiness requires five named, finite joint readings", async t => {
   const f = await fixture(t);
-  const { call } = await f.connect();
+  f.config.overview = true;
+  const { call } = await f.connect({ RUA_CAMERAS: "wrist,overview" });
   const initial = (await call("observe_robot")).data;
   const state = robotStateSchema.parse(initial.data);
   for (const value of [NaN, Infinity, -Infinity]) {
@@ -18,9 +19,8 @@ test("helper readiness requires five named, finite joint readings", async t => {
   ] as const) {
     f.config.jointNames = [...names];
     f.config.arm.measured_joints = Array(count).fill(0);
-    const status = (await call("robot_status")).data;
-    assert.equal(status.ready, false);
-    assert(Array.isArray(status.blockers) && status.blockers.includes("feedback_unavailable_or_stale"));
+    const { data } = await call("read_telemetry", {}, true);
+    assert.equal(data.error, "feedback_unavailable_or_stale");
   }
 });
 
