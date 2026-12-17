@@ -19,7 +19,9 @@ RobHarness owns the MCP client. The server never calls back into perception or t
 
 ## Who initiates observation and inspection
 
-In the proposed design, both skills cover these tools and Qwen decides when to call them. RobHarness exposes the tools and forwards the model’s calls. It continues polling `read_telemetry` independently.
+Qwen decides when to call `observe_robot` and when an unresolved job needs `inspect_run`. The MCP server waits for RUA within `run_job` and returns the execution outcome directly. Neither skill needs a routine polling loop.
+
+In the proposed integration, RobHarness forwards the model’s calls and continues collecting `read_telemetry` independently.
 
 The handoff must preserve the link between the observed revision and the submitted job, and between the run ID and its result. MCP blocks new motion while a run is unresolved. The RobHarness migration needs to use the native job schema and preserve freshness, interruption and evidence checks. The current harness expects the older single-use observation ID.
 

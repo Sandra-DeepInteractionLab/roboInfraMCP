@@ -74,6 +74,18 @@ Launch `node src/index.ts` from the MCP checkout as the client's stdio subproces
 
 Use the same state directory for MCP processes targeting the same arm. The default is `.local/mcp/`. If you set `RUA_STATE_DIR`, use the same absolute path across those processes so they can coordinate pending runs and interruptions.
 
+### Run a job and read its result
+
+Call `run_job` with `purpose` and `steps`. The call waits for RUA to finish. A resolved result needs no follow-up `inspect_run` call. While the call is pending, a client can still issue `stop` or request `cancel_run` using the pending ID from `robot_status`.
+
+| Result | What to do |
+| --- | --- |
+| `resolved: true` | Read `outcome` and the step records in `run`. Earlier steps may have moved the arm even if a later step failed. Verify the requested physical result with fresh measurements. |
+| `resolved: false`, `wait_failed` or `submission_unknown` | Keep the `run_id`. Use `inspect_run` or `inspect_trace` to establish what happened before issuing another command. A lost reply can leave the job running. |
+| Client disconnected before receiving an ID | Reconnect with the same state directory and check `robot_status.pending_run_id`. Avoid resubmitting an uncertain job. |
+
+See the [tool contracts](docs/architecture.md) and [execution wait test](docs/implementation-scope.md#verification).
+
 ### Recover a pending run
 
 - If a write lock outlasts the five-second cleanup window, wait for contention to clear and use `robot_status` to get the pending ID. For a confirmed unsent reservation, call `cancel_run` with that ID. `not_submitted` confirms the reservation is cleared. For a dispatched or uncertain run, use `inspect_run` or `inspect_trace` and fresh feedback to confirm its disposition.

@@ -5,7 +5,7 @@
 - **Branch and base** — `skills` from `observation` at `8169fac`.
 - **Outcome** — Help Qwen select the right `run_job` fields for arm motion, jaw control and combinations of the two.
 - **Original agreement** — 17 December 2026 design discussion. Keep the first iteration to two skills, retain perception in RobHarness and discuss delivery separately. The [proposed architecture](proposed-skill-architecture.md) defines component responsibilities and how the skills compose.
-- **Status** — Draft for discussion. The checks below are proposed. Implementation and method selection are pending. Earlier evidence remains in the [v0.1 record](#v01-implementation-scope).
+- **Status** — MCP changes N1 and N2 are implemented and tested. The two skills and their delivery method remain proposals. Earlier evidence remains in the [v0.1 record](#v01-implementation-scope).
 
 ## MCP native job interface
 
@@ -25,7 +25,7 @@
 | S-G | `control-gripper` | Gripper control request | Qwen requests the intended opening without moving the arm. Invalid targets are rejected. |
 | S-C | Composition | Simultaneous use discussion | Both skills work together. Execution respects the requested timing and each outcome is verified separately. |
 | S-E | Evidence boundaries | Project observation requirement and [server checks](architecture.md#target-and-motion-checks) | Stale or missing evidence cannot justify a dependent action or success claim. Hidden simulator state alone cannot change the decision. |
-| S-O | Model-directed observation and inspection | 17 December ownership decision | Both skills cover `observe_robot` and `inspect_run`. In chat, each call originates from Qwen. RobHarness adds no automatic calls to either tool. Background telemetry preserves the observed revision. |
+| S-O | Model-directed observation and inspection | 17 December ownership decision | Both skills use the result of `run_job` directly. Qwen can request `observe_robot` for evidence and `inspect_run` for recovery. RobHarness adds no automatic calls to either tool. Background telemetry preserves the observed revision. |
 
 **Agreed exclusions** — Perception remains in RobHarness. Delivery method and implementation are deferred to the next discussion.
 
@@ -59,7 +59,7 @@ S-O requires a separate RobHarness change. RobHarness at `3553b79` expects the o
 | S-G | Check valid and invalid requests and compare requested and measured opening in MuJoCo. | Pending | Pending |
 | S-C | Check coordinated and sequential execution against run traces and independent measurements. | Pending | Pending |
 | S-E | Replay stale and missing evidence. Hold agent inputs fixed while varying evaluator-only state. Inspect calls and verdicts. | Pending | Pending |
-| S-O | Trace model and MCP calls for each skill and a combined job. Check observation revisions and run IDs across telemetry ticks. Exercise stale revisions and an unresolved run. Neither may lead to an unauthorized or duplicate submission. | Pending | Pending |
+| S-O | Trace model and MCP calls for each skill and a combined job. Confirm that resolved jobs need no inspection call. Check observation revisions and run IDs across telemetry ticks. Exercise stale revisions and an unresolved run. Neither may lead to an unauthorized or duplicate submission. | Pending | Pending |
 
 Compare the same prompts and starting scenes with and without guidance. Record invalid requests, model calls, time to first motion, time to verified completion and false success claims. Keep unsuccessful runs and report hardware results separately.
 
