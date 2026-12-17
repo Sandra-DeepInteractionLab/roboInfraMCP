@@ -13,12 +13,15 @@
 
 **N2 · Approved 17 December 2026.** The user requested that `run_job` wait for RUA execution. Reuse the SDK wait. Retain inspection for recovery and preserve the existing revision and interruption paths.
 
+**N3 · Approved 17 December 2026.** The user requests zero customization of `observe_robot`, `preview_pose`, `run_job` and `stop` in MCP. Use a shared RUA SDK tool session with the configured local endpoint, arm and cameras. MCP only translates discovery, calls and returned model content. Keep the other six helpers separate.
+
 ## Acceptance
 
 ### Agreed direction and proposed acceptance criteria
 
 | ID | Capability | Source | Observable check and expected result |
 | --- | --- | --- | --- |
+| N3 | Native behavior | User decision above | Match SDK names, descriptions, schemas, formatted content, images, errors, history, wait and stop behavior through stdio. No adapter preflight, revision injection, journal gate, transport override or result rewriting for these tools. |
 | N2 | Wait for execution | User decision above | A running job keeps the tool pending. Return the run ID and actual outcome on completion or interruption. A failed wait preserves uncertainty and allows inspection without replay. Stop and cancellation remain responsive. |
 | N1 | Native job arguments | User decision above | Match the pinned SDK input schema, remove observation IDs and their lifecycle, submit with purpose and steps, preserve RUA revision checking and test interruption, telemetry, and stale revision behavior. |
 | S-A | `move-arm` | Arm motion request | Qwen produces a valid arm-only request that preserves all unrequested settings. |
@@ -30,6 +33,8 @@
 **Agreed exclusions** — Perception remains in RobHarness. Delivery method and implementation are deferred to the next discussion.
 
 ## Approved scope changes
+
+N3 supersedes N1’s locally managed revision binding and N2’s custom result and recovery fields. Use RUA’s model contract, including its native execution wait. Keep physical-equivalent sensor inputs. The earlier tests below describe the revisions where they ran.
 
 N2 supersedes the acceptance-only response. For S-O, routine jobs now return their outcome directly. Explicit inspection remains available for recovery. Controller completion alone cannot establish the physical result.
 
@@ -53,6 +58,7 @@ S-O requires a separate RobHarness change. RobHarness at `3553b79` expects the o
 
 | ID | Planned check and evidence type | Revision and evidence | Result |
 | --- | --- | --- | --- |
+| N3 | SDK comparison, scripted stdio including failure and interruption, and simulator checks. | Pending | Pending |
 | N2 | Test delayed completion, interrupted and uncertain runs, settlement and recovery through stdio. | `4bdabce` · Typecheck, 47 offline tests, 10.5-second long poll and direct MuJoCo check below | Passed for MCP |
 | N1 | Compare SDK and MCP schemas and exercise stdio calls, revision forwarding and failure cases. | `81f0b7e` · [Server tests](../test/server.test.ts), [telemetry tests](../test/telemetry.test.ts) and simulation below | Passed for MCP |
 | S-A | Check request validity and compare requested and measured arm motion in MuJoCo. | Pending | Pending |
