@@ -28,7 +28,7 @@ export async function fixture(t: TestContext, deployment = "simulator") {
     segment: null, tool: null, interlocks: [],
   };
   const config = {
-    arm, jpeg, overview: false, jointNames: ["a","b","c","d","e"], instance: crypto.randomUUID(), profile: "test-profile", live: true, camera: true,
+    arm, jpeg, arms: ["arm"], overview: false, jointNames: ["a","b","c","d","e"], instance: crypto.randomUUID(), profile: "test-profile", live: true, camera: true,
     wait: "complete" as "complete" | "hold" | "fail", emptyPolls: 0,
     traceInstance: "", traceArm: "", traceRunId: "", controller: "main",
     nullCapture: false, bounds: undefined as number[] | undefined, refusal: 0,
@@ -41,6 +41,9 @@ export async function fixture(t: TestContext, deployment = "simulator") {
   const waiting = Promise.withResolvers<void>();
   const finish = Promise.withResolvers<JobRun["phase"]>();
   const requests: string[] = [];
+  const observations: unknown[] = [];
+  const cameras = () => [{ name: "wrist", available: config.camera },
+    ...(config.overview ? [{ name: "overview", available: true }] : [])];
   const jobs: ReturnType<typeof submitJobRunRequestSchema.parse>[] = [];
   let run: JobRun;
   const http = createServer(async (req, res) => {
@@ -59,12 +62,19 @@ export async function fixture(t: TestContext, deployment = "simulator") {
       res.write(`id: ${config.instance}:1\nevent: snapshot\ndata: ${JSON.stringify(snapshot)}\n\n`);
       return;
     }
-    if (url === "/v1/arms") return answer([{ id: "arm", controller_id: config.controller }]);
+    if (url === "/v1/arms") return answer(config.arms.map(id => ({ id, controller_id: config.controller })));
+    if (url === "/robot") return answer({
+      robot: config.profile, cameras: cameras(),
+      arms: Object.fromEntries(config.arms.map(id => [id, {
+        has_gripper: true, joint_count: 5, joint_names: config.jointNames,
+        supports_joint_moves: true, supports_pose_moves: true,
+      }])),
+    });
     if (url === "/v1/arms/arm/state") return answer(state().arms[0]);
     if (url === "/state") return answer(state());
-    if (url === "/cameras") return answer([{ name: "wrist", available: config.camera },
-      ...(config.overview ? [{ name: "overview", available: true }] : [])]);
+    if (url === "/cameras") return answer(cameras());
     if (url === "/observations") {
+      observations.push(body);
       if (!config.camera) return answer({ status: "observation_required_camera_unavailable", camera: "wrist" });
       return answer({
         state: state(), status: "observation_captured", missing_optional_cameras: [],
@@ -94,8 +104,10 @@ export async function fixture(t: TestContext, deployment = "simulator") {
       const job = submitJobRunRequestSchema.parse(body);
       assert(job.program.kind === "source");
       jobs.push(job);
-      run = { arms: ["arm"], id: job.request_id, compilation_id: "test", continuation: null,
-        requested_steps: jobSchema.parse(job.program.job).steps, steps: [], phase: { state: "running", step: 0 } };
+      const requested_steps = jobSchema.parse(job.program.job).steps;
+      const arms = [...new Set(requested_steps.flatMap(step => Object.keys(step.arms)))];
+      run = { arms, id: job.request_id, compilation_id: "test", continuation: null,
+        requested_steps, steps: [], phase: { state: "running", step: 0 } };
       if (config.refusal) {
         res.statusCode = config.refusal;
         return answer({ detail: "RAW PRIVATE BODY" });
@@ -140,10 +152,12 @@ export async function fixture(t: TestContext, deployment = "simulator") {
     RUA_CAMERAS: "wrist", RUA_SERVER_CONFIG: path, RUA_INSTANCE_ID: config.instance,
     RUA_PROFILE: config.profile, RUA_DEPLOYMENT: deployment,
   };
-  async function connect(changes: Record<string, string> = {}) {
+  async function connect(changes: NodeJS.ProcessEnv = {}) {
+    const settings = { ...env, ...changes };
+    const childEnv = Object.fromEntries(Object.entries(settings).filter((pair): pair is [string,string] => pair[1] !== undefined));
     const client = new Client({ name: "integration", version: "0.1.0" });
     const transport = new StdioClientTransport({ command: process.execPath, args: ["src/index.ts"],
-      env: { ...env, ...changes }, stderr: "pipe" });
+      env: childEnv, stderr: "pipe" });
     await client.connect(transport);
     t.after(() => client.close());
     async function call(name: string, args: Record<string, unknown> = {}, error = false) {
@@ -163,6 +177,6 @@ export async function fixture(t: TestContext, deployment = "simulator") {
   return {
     waiting: waiting.promise, finish: finish.resolve,
     env, connect, config,
-    requests, jobs, run: () => run,
+    requests, observations, jobs, run: () => run,
   };
 }

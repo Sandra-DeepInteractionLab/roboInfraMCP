@@ -5,7 +5,7 @@ import {
   type RobotState,
 } from "hebbian-rua";
 import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
-import type { Config } from "./config.ts";
+import { discover, type Config } from "./config.ts";
 import { hasJointFeedback, validJpeg } from "./evidence.ts";
 import { helpers, nativeReply, validHelper } from "./tools.ts";
 
@@ -62,10 +62,18 @@ function finishState(run: JobRun) {
     resolved: !uncertain && ["completed", "canceled", "stopped"].includes(run.phase.state) };
 }
 
-export function robot(config: Config) {
-  const { origin, arm, controller, cameras } = config;
-  const client = createRuaClient(origin);
-  const native = createRobotTools({ connection: client, arm, cameras });
+export async function robot(settings: Config) {
+  const client = createRuaClient(settings.origin);
+  const config = await discover(client, settings).catch(error => {
+    client.close();
+    throw error;
+  });
+  const { origin, arms, arm, controller, cameras } = config;
+  const native = createRobotTools({
+    connection: client, arm, cameras: settings.cameras,
+    optionalCameras: settings.cameras.length ? [] : cameras,
+    jobScope: arms.length > 1 ? { kind: "named", arms } : undefined,
+  });
   const tools: Tool[] = [
     ...native.tools.map(({ name, description, parameters }) => ({
       name, description, inputSchema: parameters as Tool["inputSchema"],
@@ -182,8 +190,8 @@ export function robot(config: Config) {
   }
 
   function matchesRun(run: JobRun, id: string) {
-    return run.id === id && run.arms.length === 1 && run.arms[0] === arm &&
-      run.steps.every(step => step.every(entry => entry.arm === arm));
+    return run.id === id && run.arms.length > 0 && run.arms.every(id => arms.includes(id)) &&
+      run.steps.every(step => step.every(entry => run.arms.includes(entry.arm)));
   }
 
   async function call(name: string, args: Data, request: string, signal: AbortSignal) {
@@ -210,8 +218,10 @@ export function robot(config: Config) {
           (trace.rejection && trace.run)) return failure("trace_mismatch");
       if (!trace.run) {
         const source = trace.submission.request;
-        if (source.kind !== "source" || !source.job.steps.length || source.job.steps.some(step =>
-          Object.keys(step.arms).length !== 1 || !Object.hasOwn(step.arms, arm))) return failure("trace_mismatch");
+        if (source.kind !== "source" || !source.job.steps.length || source.job.steps.some(step => {
+          const ids = Object.keys(step.arms);
+          return !ids.length || ids.some(id => !arms.includes(id));
+        })) return failure("trace_mismatch");
         if (!trace.rejection) return reply({ run_id, trace, units, resolved: false });
         return reply({ run_id, trace, units, outcome: "refused", resolved: true });
       }

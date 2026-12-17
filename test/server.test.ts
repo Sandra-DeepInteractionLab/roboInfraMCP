@@ -70,7 +70,8 @@ test("stdio exposes SDK default tools and preserves native model output", async 
     assert.match(JSON.stringify(request.program), /1\.570796/);
   }
   assert(!f.requests.includes("/state"));
-  assert(!f.requests.includes("/v1/arms"));
+  assert.equal(f.requests.filter(path => path === "/v1/arms").length, 1);
+  assert.equal(f.requests.filter(path => path === "/robot").length, 1);
   assert(!f.requests.includes("/cameras"));
   const history = await call("observe_robot", { source: "last_job_run" });
   assert.match(JSON.stringify(history.data.cameraNames), /Job run .*wrist/);
@@ -121,6 +122,7 @@ test("robot_status reads only the configured arm and returns its four fields", a
 test("helpers inspect a running job only for the configured arm", async t => {
   const f = await fixture(t);
   const { call } = await f.connect();
+  f.config.arms.push("other");
   const other = await f.connect({ RUA_ARM: "other" });
   assert.deepEqual((await call("list_cameras")).data.cameras, [{ name: "wrist", available: true }]);
   f.config.wait = "hold";
@@ -148,6 +150,7 @@ test("trace without a run must describe the configured arm", async t => {
   f.config.refusal = 422;
   await call("run_job", job(), true);
   const run_id = f.run().id;
+  f.config.arms.push("other");
   const other = await f.connect({ RUA_ARM: "other" });
   assert.equal((await other.call("inspect_trace", { run_id }, true)).data.error, "trace_mismatch");
   assert.equal((await call("inspect_trace", { run_id })).data.outcome, "refused");
