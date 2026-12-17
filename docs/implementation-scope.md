@@ -5,7 +5,7 @@
 - **Branch and base** — `skills` from `observation` at `8169fac`.
 - **Outcome** — Help Qwen select the right `run_job` fields for arm motion, jaw control and combinations of the two.
 - **Original agreement** — 17 December 2026 design discussion. Keep the first iteration to two skills, retain perception in RobHarness and discuss delivery separately. The [proposed architecture](proposed-skill-architecture.md) defines component responsibilities and how the skills compose.
-- **Status** — MCP changes N1 and N2 are implemented and tested. The two skills and their delivery method remain proposals. Earlier evidence remains in the [v0.1 record](#v01-implementation-scope).
+- **Status** — N3 implements the four native RUA calls and supersedes parts of N1 and N2. The [six additional tools](rua-native-audit.md#six-additional-mcp-tools-for-review) remain available for review. The two skills and their delivery method remain proposals. Earlier evidence remains in the [v0.1 record](#v01-implementation-scope).
 
 ## MCP native job interface
 
@@ -58,7 +58,7 @@ S-O requires a separate RobHarness change. RobHarness at `3553b79` expects the o
 
 | ID | Planned check and evidence type | Revision and evidence | Result |
 | --- | --- | --- | --- |
-| N3 | SDK comparison, scripted stdio including failure and interruption, and simulator checks. | Pending | Pending |
+| N3 | SDK comparison, scripted stdio including failure and interruption, and simulator checks. | `2916d7b` · SDK parity tests and MuJoCo evidence below | Passed for MCP |
 | N2 | Test delayed completion, interrupted and uncertain runs, settlement and recovery through stdio. | `4bdabce` · Typecheck, 47 offline tests, 10.5-second long poll and direct MuJoCo check below | Passed for MCP |
 | N1 | Compare SDK and MCP schemas and exercise stdio calls, revision forwarding and failure cases. | `81f0b7e` · [Server tests](../test/server.test.ts), [telemetry tests](../test/telemetry.test.ts) and simulation below | Passed for MCP |
 | S-A | Check request validity and compare requested and measured arm motion in MuJoCo. | Pending | Pending |
@@ -68,6 +68,8 @@ S-O requires a separate RobHarness change. RobHarness at `3553b79` expects the o
 | S-O | Trace model and MCP calls for each skill and a combined job. Confirm that resolved jobs need no inspection call. Check observation revisions and run IDs across telemetry ticks. Exercise stale revisions and an unresolved run. Neither may lead to an unauthorized or duplicate submission. | Pending | Pending |
 
 Compare the same prompts and starting scenes with and without guidance. Record invalid requests, model calls, time to first motion, time to verified completion and false success claims. Keep unsuccessful runs and report hardware results separately.
+
+**N3 native tools.** Typecheck and 15 offline tests passed, including [direct SDK comparisons](../test/server.test.ts). Tests tied to the removed journal, authorization and transport policies were retired. On the default cube-free MuJoCo fixture the [stdio smoke](../scripts/sim-smoke.ts) used isolated ports 19792 and 19781 because the usual port was occupied. The test client used the matching URL and checkout root. It verified current and historical observations, preview, a completed motion (`1e59b114-c899-4b4a-a902-5590241c700b`), cancellation (`aeca9357-bf52-42c6-ae9d-8a40592df002`), stop (`d353570c-7ef2-417c-8595-a4e7012d5497`) and matching traces. The test driver used SDK history to find the active job by its unique purpose. A separate MCP call returned both telemetry images. Hardware, model selection and harness compatibility remain unverified.
 
 **N2 execution wait.** In default MuJoCo, run `de90f7bb-f2df-4640-9f23-4bb2da317c7d` was pending at 300 ms. The same `run_job` call returned its completed run after 1.83 seconds with `resolved: true`. Pending status cleared without an `inspect_run` call. This checks the wait behavior only.
 

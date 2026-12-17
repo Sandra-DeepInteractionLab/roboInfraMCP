@@ -7,7 +7,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import {
-  executionTraceSchema, jobRunSchema, observationFrameSchema, posePreviewBatchResponseSchema, robotStateSchema,
+  createRuaClient, executionTraceSchema, jobRunSchema, previewAnswerSchema, robotStateSchema,
 } from "hebbian-rua";
 import { z } from "zod";
 
@@ -39,71 +39,43 @@ function simulatorEnvironment() {
 }
 
 const env = simulatorEnvironment();
+const history = createRuaClient(env.RUA_API_URL);
 const client = new Client({ name: "robo-infra-mujoco-smoke", version: "0.1.0" });
 
 function log(record: object) {
   console.log(JSON.stringify(record));
 }
 
-async function call(name: string, args: Record<string, unknown> = {}) {
+async function call(name: string, args: Record<string, unknown> = {}, expectError = false) {
   const result = CallToolResultSchema.parse(await client.callTool({ name, arguments: args }));
   const error = result.content.find(item => item.type === "text");
-  if (result.isError) throw new Error(`${name} failed: ${error?.text.slice(0, 400)}`);
-  assert(result.structuredContent, `Missing structured result from ${name}`);
-  return { data: result.structuredContent, content: result.content };
+  if (!!result.isError !== expectError) throw new Error(`${name} failed: ${error?.text.slice(0, 400)}`);
+  const data = result.structuredContent ?? z.record(z.string(), z.unknown()).parse(result._meta?.data);
+  return { data, content: result.content, names: result._meta?.cameraNames };
 }
 
 async function observe() {
-  const { data, content } = await call("observe_robot", { source: "current" });
-  const state = robotStateSchema.parse(data.state);
+  const { data, content, names } = await call("observe_robot", { source: "current" });
+  const state = robotStateSchema.parse(data);
   assert.equal(state.robot, env.RUA_PROFILE);
   assert.equal(state.arms.length, 1);
   const [arm] = state.arms;
   assert.equal(arm.arm, env.RUA_ARM);
   assert.equal(arm.mode, "holding");
-  assert.deepEqual(data.blockers, [], "Observation must permit a subsequent command");
   assert(arm.tool && arm.sampled_unix_nano && arm.measured_joints.length === 5);
   const images = content.filter(item => item.type === "image");
   assert.equal(images.length, cameras.length);
-  const frames = z.array(observationFrameSchema.omit({ jpeg_base64: true }).extend({
-    name: z.string(), image_index: z.int().nonnegative(),
-  })).parse(data.cameras);
-  assert.deepEqual(frames.map(frame => frame.name).sort(), cameras);
-  assert.deepEqual(frames.map(frame => frame.image_index).sort(), [0, 1]);
-  const evidence = frames.map(({ image_index, ...metadata }) => {
-    // MuJoCo can supply a retrieval interval without a source capture timestamp.
-    const [start, end] = metadata.retrieved_between_unix_seconds;
-    assert(start > 0 && start <= end, "Invalid simulator frame retrieval interval");
-    const image = images[image_index];
+  const labels = z.array(z.string()).parse(names);
+  assert.deepEqual([...labels].sort(), cameras);
+  const evidence = images.map((image, index) => {
     const bytes = Buffer.from(image.data, "base64");
     assert.equal(image.mimeType, "image/jpeg");
     assert(bytes.length > 4 && bytes.readUInt16BE() === 0xffd8 && bytes.readUInt16BE(bytes.length - 2) === 0xffd9);
-    return { ...metadata, jpeg_bytes: bytes.length };
+    return { name: labels[index], jpeg_bytes: bytes.length };
   });
   log({ revision: arm.revision, sampled: arm.sampled_unix_nano, position_m: arm.tool.position, evidence });
   return { position: arm.tool.position,
     sampled: BigInt(arm.sampled_unix_nano), commandId: arm.last_command?.command_id };
-}
-
-async function inspect(run_id: string, expected: "running" | "completed" | "canceled" | "stopped") {
-  const deadline = performance.now() + 30_000;
-  let holdingDeadline: number | undefined;
-  while (performance.now() < deadline) {
-    const { data } = await call("inspect_run", { run_id });
-    const run = jobRunSchema.parse(data.run);
-    assert.equal(run.id, run_id);
-    if (run.phase.state === expected) {
-      if (expected === "running" || data.resolved === true) return run;
-      // RUA may publish the stop record before the first new holding sample.
-      holdingDeadline ??= performance.now() + 2_000;
-      assert(expected === "stopped" && data.resolved === false && performance.now() < holdingDeadline,
-        `Unresolved motion outcome for ${run_id}`);
-    } else if (["completed", "canceled", "stopped"].includes(run.phase.state)) {
-      throw new Error(`Expected ${expected} for ${run_id}, got ${JSON.stringify(run.phase)}`);
-    }
-    await delay(75);
-  }
-  throw new Error(`Timed out waiting for ${expected}. Inspect ${run_id} before retrying.`);
 }
 
 async function exercise(initial: Awaited<ReturnType<typeof observe>>, position_mm: number[],
@@ -114,7 +86,7 @@ async function exercise(initial: Awaited<ReturnType<typeof observe>>, position_m
   const preview = await call("preview_pose", {
     poses: [{ pose: { position_mm, max_joint_speed_degrees_per_second } }],
   });
-  const [{ answer }] = posePreviewBatchResponseSchema.parse(preview.data).results;
+  const [{ answer }] = z.array(z.object({ answer: previewAnswerSchema })).parse(preview.data.results);
   assert(answer.status === "projected", "Preview refused");
   const outcome = answer.projection.outcome;
   assert(outcome.kind === "projected" && outcome.within_tolerance, "Preview unavailable or limited");
@@ -122,40 +94,43 @@ async function exercise(initial: Awaited<ReturnType<typeof observe>>, position_m
   assert.equal(before.commandId, initial.commandId, "Command issued during preview");
   assert(distance(initial.position, before.position) < 0.005, "Tool moved during preview");
   const goal = { position_mm, orientation: { quaternion: outcome.pose.quaternion } };
+  const purpose = `MuJoCo smoke test for ${expected} ${crypto.randomUUID()}`;
   const pending = call("run_job", {
-    purpose: `MuJoCo smoke test for ${expected}`,
-    steps: [{ goal, max_joint_speed_degrees_per_second }],
-  });
+    purpose, steps: [{ goal, max_joint_speed_degrees_per_second }],
+  }, expected !== "completed");
   let interruptedId: string | undefined;
   if (expected !== "completed") {
-    // The journal reserves an ID before admission. Confirm the run is live
-    // before interrupting while run_job is still awaiting its outcome.
+    // Native run_job returns its ID at completion. Only the test driver
+    // needs to find this exact job while it is running.
     const ended = pending.then(() => { throw new Error("Run ended before interruption"); });
     const deadline = performance.now() + 30_000;
     while (performance.now() < deadline) {
       await Promise.race([delay(75), ended]);
+      const { jobs } = await history.searchHistory({ text: purpose });
+      if (!jobs.length) continue;
+      assert.equal(jobs.length, 1);
+      const run_id = z.uuid().parse(jobs[0].run_id);
       const { data } = await call("robot_status");
-      if (!data.pending_run_id) continue;
-      const run_id = z.uuid().parse(data.pending_run_id);
       if (data.mode === "holding") continue;
-      await inspect(run_id, "running");
+      const active = jobRunSchema.parse((await call("inspect_run", { run_id })).data.run);
+      assert.equal(active.id, run_id);
+      assert.equal(active.phase.state, "running");
       interruptedId = run_id;
-      const response = expected === "canceled" ? await call("cancel_run", { run_id }) : await call("stop");
-      assert.equal(response.data.status, "requested");
+      if (expected === "canceled") {
+        const response = await call("cancel_run", { run_id });
+        assert.equal(response.data.status, "requested");
+      } else {
+        await call("stop");
+      }
       break;
     }
     assert(interruptedId, "Timed out waiting to interrupt the active run");
   }
-  const { data } = await pending;
-  const run_id = z.uuid().parse(data.run_id);
+  const run = jobRunSchema.parse((await pending).data);
+  const run_id = z.uuid().parse(run.id);
   if (interruptedId) assert.equal(run_id, interruptedId);
-  assert.equal(data.operation_id, run_id);
-  assert.equal(data.status, expected);
-  const run = jobRunSchema.parse(data.run);
-  assert.equal(run.id, run_id);
   assert.equal(run.phase.state, expected);
-  if (!data.resolved) await inspect(run_id, expected);
-  log({ run_id, operation_id: data.operation_id, expected, goal, max_joint_speed_degrees_per_second });
+  log({ run_id, expected, goal, max_joint_speed_degrees_per_second });
   const trace = executionTraceSchema.parse((await call("inspect_trace", { run_id })).data.trace);
   assert.equal(trace.run_id, run_id);
   assert.equal(trace.server_instance_id, env.RUA_INSTANCE_ID);
@@ -209,6 +184,10 @@ async function smoke() {
   const initial = await observe();
   const y = distance(initial.position, [0.18, 0, 0.16]) < 0.01 ? 20 : 0;
   const moved = await exercise(initial, [180, y, 160], "completed");
+  const previous = await call("observe_robot", { source: "last_job_run" });
+  const frames = previous.content.filter(block => block.type === "image");
+  assert(frames.length > 0, "Expected native job history on the same connection");
+  assert.equal(frames.length, z.array(z.string()).parse(previous.names).length);
   const canceled = await exercise(moved, [180, y - 20, 160], "canceled");
   await exercise(canceled, [180, y + 20, 160], "stopped");
   log({ result: "MuJoCo MCP smoke passed" });
@@ -217,5 +196,6 @@ async function smoke() {
 try {
   await smoke();
 } finally {
+  history.close();
   await client.close();
 }

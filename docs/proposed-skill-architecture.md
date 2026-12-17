@@ -12,7 +12,7 @@ Qwen can use either skill or combine both in one decision. Reading a skill has n
 | --- | --- |
 | Pi and Qwen | Interpret the instruction, select relevant guidance, choose tools and decide what to do with the evidence. |
 | RobHarness | Supply validated observations. Perception interprets camera frames. Telemetry supplies measured arm and jaw state. The adapter handles the client-facing tool contract. |
-| MCP server | Maintain the two guides alongside the [tool catalog](../src/tools.ts). Enforce the target, validation, freshness and interruption checks. Pass the expected arm revision to RUA. |
+| MCP server | Maintain the two guides alongside the [tool catalog](../src/tools.ts). Expose the native RUA tools and keep helper-specific checks on the helper paths. |
 | RUA and controller | Plan and execute submitted steps, monitor motion and report results. |
 
 RobHarness owns the MCP client. The server never calls back into perception or telemetry. Pi retains control of scheduling and retries.
@@ -23,7 +23,7 @@ Qwen decides when to call `observe_robot` and when an unresolved job needs `insp
 
 In the proposed integration, RobHarness forwards the model’s calls and continues collecting `read_telemetry` independently.
 
-The handoff must preserve the link between the observed revision and the submitted job, and between the run ID and its result. MCP blocks new motion while a run is unresolved. The RobHarness migration needs to use the native job schema and preserve freshness, interruption and evidence checks. The current harness expects the older single-use observation ID.
+Use the SDK's `run_job` outcome for routine execution and measure the physical result separately. `inspect_run` is available when recovery requires a known RUA run ID. The RobHarness migration must support SDK text and images and verify the physical evidence it consumes. The currently separate harness work still expects the older MCP result contract.
 
 ## Open decision
 

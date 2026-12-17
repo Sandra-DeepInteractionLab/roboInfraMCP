@@ -57,7 +57,7 @@ python3 scripts/sim-start.py --with-cube
 
 ## Connect an MCP client
 
-Confirm that the endpoint belongs to the simulator server you launched with the pinned RUA configuration. Read its instance ID with `curl -fsS http://127.0.0.1:18792/instance`. Put the confirmed ID and absolute configuration path in the MCP client's environment, using this fixture setup. After a RUA restart, verify the launch configuration and instance ID again.
+Confirm that the endpoint belongs to the simulator server you launched with the pinned RUA configuration. Read its instance ID with `curl -fsS http://127.0.0.1:18792/instance`. The native session uses the endpoint, arm and camera settings. Set the confirmed instance ID and absolute configuration path to use the target-aware helpers. After a RUA restart, verify the launch configuration and instance ID again.
 
 ```sh
 export RUA_API_URL='http://127.0.0.1:18792'
@@ -70,27 +70,15 @@ export RUA_SERVER_CONFIG="$PWD/.local/rua/examples/mujoco_sim/server.json"
 export RUA_CAMERAS='sim_overview,sim_wrist'
 ```
 
-Launch `node src/index.ts` from the MCP checkout as the client's stdio subprocess, or give the client the absolute path to `src/index.ts`. The client can call `robot_status`, `list_cameras`, and `observe_robot` before any motion. With two configured cameras, call `read_telemetry` with empty arguments to read arm feedback and both current JPEGs. Telemetry is pull-based and leaves the observed arm revision used by `run_job` alone. See the [telemetry contract](docs/architecture.md#read-only-telemetry). RUA's `/state` does not expose the deployment mode. The server pairs the operator's launch configuration with the pinned RUA instance and checks the configured controller and arm. See [runtime architecture](docs/architecture.md) for the remaining readiness checks.
-
-Use the same state directory for MCP processes targeting the same arm. The default is `.local/mcp/`. If you set `RUA_STATE_DIR`, use the same absolute path across those processes so they can coordinate pending runs and interruptions.
+Launch `node src/index.ts` from the MCP checkout as the client's stdio subprocess. The server exposes the native RUA SDK tools `observe_robot`, `preview_pose`, `run_job` and `stop`. The status and telemetry helpers use the configured profile, instance and controller to evaluate the target. With two configured cameras, `read_telemetry({})` returns measured arm feedback and both JPEGs. See the [tool contracts](docs/architecture.md#mcp-tools-and-their-rua-operations) and [telemetry fields](docs/architecture.md#read-only-telemetry).
 
 ### Run a job and read its result
 
-Call `run_job` with `purpose` and `steps`. The call waits for RUA to finish. A resolved result needs no follow-up `inspect_run` call. While the call is pending, a client can still issue `stop` or request `cancel_run` using the pending ID from `robot_status`.
-
-| Result | What to do |
-| --- | --- |
-| `resolved: true` | Read `outcome` and the step records in `run`. Earlier steps may have moved the arm even if a later step failed. Verify the requested physical result with fresh measurements. |
-| `resolved: false`, `wait_failed` or `submission_unknown` | Keep the `run_id`. Use `inspect_run` or `inspect_trace` to establish what happened before issuing another command. A lost reply can leave the job running. |
-| Client disconnected before receiving an ID | Reconnect with the same state directory and check `robot_status.pending_run_id`. Avoid resubmitting an uncertain job. |
-
-See the [tool contracts](docs/architecture.md) and [execution wait test](docs/implementation-scope.md#verification).
+Call `run_job` with `purpose` and `steps`. The native tool waits for the RUA result. Read the SDK's returned text and any camera images. Verify the requested physical result with fresh measurements where needed. Earlier steps may have moved the arm even if a later step failed.
 
 ### Recover a pending run
 
-- If a write lock outlasts the five-second cleanup window, wait for contention to clear and use `robot_status` to get the pending ID. For a confirmed unsent reservation, call `cancel_run` with that ID. `not_submitted` confirms the reservation is cleared. For a dispatched or uncertain run, use `inspect_run` or `inspect_trace` and fresh feedback to confirm its disposition.
-- An exclusive SQLite lock can also block reads. If cancellation cannot verify the pending run, it returns `journal_unavailable` and sends no cancellation request. The target-verified `stop` path remains available. Retry cancellation or inspection after the lock clears. An absent `pending_run_id` in an error response leaves pending status unknown.
-- If an interruption reports `peer_invalidation_failed`, confirm the controller outcome and pause new submissions until the shared state directory is writable and peer processes have discarded their prior observations. The peer warning is retained if the controller reply is lost. When the journal is also unreadable, the `warnings` array includes both warnings and `pending_run_id` is omitted.
+If the connection ends during a job, RUA can continue executing accepted work. Use `inspect_run` or `inspect_trace` with the RUA run ID when known. To request cancellation by ID, use `cancel_run`. Confirm the outcome before sending more motion. The native tool surface does not publish an active run ID while the job is waiting.
 
 ## Exercise the MuJoCo fixture
 
@@ -104,7 +92,7 @@ Download the Apple Silicon CLI archive `rua-macos-arm64.tar.gz` and its matching
 )
 ```
 
-**Historical simulator smoke.** The recorded smoke runs used the stock starting pose. To reproduce that baseline, use the tested launcher revision from the [smoke evidence](docs/implementation-scope.md#simulator-smoke-evidence). Confirm that port 18792 belongs to that server and that its `/instance` ID matches `RUA_INSTANCE_ID`. From the MCP checkout, enable the simulated arm outside MCP, then run the [motion smoke script](scripts/sim-smoke.ts) with the fixture environment above.
+With the default cube-free launcher running, confirm that port 18792 belongs to the fixture and its `/instance` ID matches `RUA_INSTANCE_ID`. From the MCP checkout, enable the simulated arm outside MCP and run the [motion smoke script](scripts/sim-smoke.ts). The script exercises native observation, preview, job execution, stop and same-session camera history. It also checks the inspection and cancellation helpers. The cancellation test finds the in-flight run ID through a direct SDK history lookup.
 
 ```sh
 .local/bin/rua --server http://127.0.0.1:18792 enable arm
