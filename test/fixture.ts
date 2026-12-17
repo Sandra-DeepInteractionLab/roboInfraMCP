@@ -1,4 +1,4 @@
-import { createServer, type ServerResponse } from "node:http";
+import { createServer } from "node:http";
 import { once } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -28,11 +28,10 @@ export async function fixture(t: TestContext, deployment = "simulator") {
     segment: null, tool: null, interlocks: [],
   };
   const config = {
-    arm, jpeg, overview: false, jointNames: ["a","b","c","d","e"], instance: crypto.randomUUID(), profile: "test-profile", live: true, camera: true, redirect: false,
-    dropControl: undefined as (() => void) | undefined,
-    wait: "complete" as "complete" | "hold" | "fail" | "uncertain", emptyPolls: 0,
-    instancesUntilPause: 0, truncate: false, expired: false, traceInstance: "", traceArm: "", traceRunId: "",
-    controller: "main", staleCamera: false, nullCapture: false, bounds: undefined as number[] | undefined, refusal: 0, hold: false, drop: false, timeout: false,
+    arm, jpeg, overview: false, jointNames: ["a","b","c","d","e"], instance: crypto.randomUUID(), profile: "test-profile", live: true, camera: true,
+    wait: "complete" as "complete" | "hold" | "fail", emptyPolls: 0,
+    traceInstance: "", traceArm: "", traceRunId: "", controller: "main",
+    nullCapture: false, bounds: undefined as number[] | undefined, refusal: 0,
   };
   const state = () => ({
     arms: [{ ...arm, sampled_unix_nano: config.live ? timestamp() : arm.sampled_unix_nano }],
@@ -41,12 +40,8 @@ export async function fixture(t: TestContext, deployment = "simulator") {
   });
   const waiting = Promise.withResolvers<void>();
   const finish = Promise.withResolvers<JobRun["phase"]>();
-  const submitted = Promise.withResolvers<void>();
-  const paused = Promise.withResolvers<void>();
-  const resume = Promise.withResolvers<boolean>();
   const requests: string[] = [];
   const jobs: ReturnType<typeof submitJobRunRequestSchema.parse>[] = [];
-  let held: ServerResponse | undefined;
   let run: JobRun;
   const http = createServer(async (req, res) => {
     const url = req.url!;
@@ -56,22 +51,16 @@ export async function fixture(t: TestContext, deployment = "simulator") {
     let text = "";
     for await (const data of req) text += data;
     const body = text && JSON.parse(text);
-    if (url === "/instance") {
-      if (config.instancesUntilPause > 0 && --config.instancesUntilPause === 0) {
-        paused.resolve();
-        if (!(await resume.promise)) return res.destroy();
-      }
-      return answer({ id: config.instance });
+    if (url === "/instance") return answer({ id: config.instance });
+    if (url === "/events") {
+      res.writeHead(200, { "Content-Type": "text/event-stream", "X-RUA-Run-Cursor": config.instance });
+      const snapshot = { server_instance_id: config.instance, sequence: 1, run_sequence: 0,
+        items: [{ kind: "state", state: state() }] };
+      res.write(`id: ${config.instance}:1\nevent: snapshot\ndata: ${JSON.stringify(snapshot)}\n\n`);
+      return;
     }
     if (url === "/v1/arms") return answer([{ id: "arm", controller_id: config.controller }]);
-    if (url === "/state") {
-      if (config.timeout) return;
-      if (config.redirect) {
-        res.writeHead(307, { Location: "/other" });
-        return res.end();
-      }
-      return answer(state());
-    }
+    if (url === "/state") return answer(state());
     if (url === "/cameras") return answer([{ name: "wrist", available: config.camera },
       ...(config.overview ? [{ name: "overview", available: true }] : [])]);
     if (url === "/observations") {
@@ -80,7 +69,7 @@ export async function fixture(t: TestContext, deployment = "simulator") {
         state: state(), status: "observation_captured", missing_optional_cameras: [],
         cameras: { ...(config.overview ? { overview: { jpeg_base64: jpeg, captured_at_unix_ns: config.nullCapture ? null : timestamp(),
           retrieved_between_unix_seconds: [Date.now()/1000 - 0.1, Date.now()/1000] } } : {}),
-          wrist: { jpeg_base64: config.jpeg, captured_at_unix_ns: config.nullCapture ? null : config.staleCamera ? "1" : timestamp(),
+          wrist: { jpeg_base64: config.jpeg, captured_at_unix_ns: config.nullCapture ? null : timestamp(),
           retrieved_between_unix_seconds: config.bounds ?? [Date.now()/1000 - 0.1, Date.now()/1000] } },
       });
     }
@@ -88,13 +77,17 @@ export async function fixture(t: TestContext, deployment = "simulator") {
       assert.equal(body.poses[0].pose.position[0], 0.18);
       return answer({ results: [{ id: body.poses[0].id, answer: { status: "refused", reason: "unreachable", detail: "outside" } }] });
     }
-    if (config.dropControl && (url === "/commands" || url.endsWith("/cancel"))) {
-      config.dropControl();
-      return res.destroy();
-    }
     if (url === "/commands") {
       assert.equal(body.command.kind, "stop");
       return answer({ status: "accepted", records: [] });
+    }
+    if (url.startsWith("/operations/") && url.endsWith("/completion")) {
+      return answer({ state_sequence: "1", records: [{ arm: "arm", record: {
+        command_id: "halt", label: "stop", command: { kind: "control", action: "stop" }, accepted_unix_nano: "1",
+        phase: { kind: "finished", achieved: null, completion: {
+          outcome: "completed", finished_unix_nano: "2", detail: null, gripper: null,
+        } }, checkpoints: [], trace_context: null,
+      } }] });
     }
     if (url === "/job-runs") {
       const job = submitJobRunRequestSchema.parse(body);
@@ -102,34 +95,22 @@ export async function fixture(t: TestContext, deployment = "simulator") {
       jobs.push(job);
       run = { arms: ["arm"], id: job.request_id, compilation_id: "test", continuation: null,
         requested_steps: jobSchema.parse(job.program.job).steps, steps: [], phase: { state: "running", step: 0 } };
-      submitted.resolve();
       if (config.refusal) {
         res.statusCode = config.refusal;
         return answer({ detail: "RAW PRIVATE BODY" });
       }
-      if (config.drop) return res.destroy();
-      if (config.truncate) {
-        res.writeHead(200, { "Content-Length": 38 });
-        res.write('"partial');
-        setTimeout(() => res.destroy(), 25);
-        return;
-      }
-      if (config.hold) { held = res; return; }
       return answer(run.id);
     }
     if (run && url === "/job-runs/" + run.id + "/completion") {
       assert.equal(req.method, "GET");
       if (config.emptyPolls > 0) { config.emptyPolls--; return answer(null); }
       waiting.resolve();
-      if (config.wait === "fail") return res.destroy();
+      if (config.wait === "fail") { res.writeHead(503); return answer({ detail: "unavailable" }); }
       if (config.wait === "hold") run.phase = await finish.promise;
-      else if (config.wait === "uncertain") {
-        run.phase = { state: "stopped", failure: { stage: "admission_unknown", detail: "lost", step: 0 } };
-      } else run.phase = { state: "completed" };
+      else run.phase = { state: "completed" };
       return answer(run);
     }
     if (run && url === "/job-runs/" + run.id) {
-      if (config.expired) { res.writeHead(404); return res.end(); }
       return answer(run);
     }
     if (run && url === "/job-runs/" + run.id + "/cancel") return res.end();
@@ -156,7 +137,7 @@ export async function fixture(t: TestContext, deployment = "simulator") {
   assert(address && typeof address !== "string");
   const env = {
     RUA_API_URL: "http://127.0.0.1:" + address.port, RUA_ARM: "arm", RUA_CONTROLLER: "main",
-    RUA_CAMERAS: "wrist", RUA_STATE_DIR: root, RUA_SERVER_CONFIG: path, RUA_INSTANCE_ID: config.instance,
+    RUA_CAMERAS: "wrist", RUA_SERVER_CONFIG: path, RUA_INSTANCE_ID: config.instance,
     RUA_PROFILE: config.profile, RUA_DEPLOYMENT: deployment,
   };
   async function connect(changes: Record<string, string> = {}) {
@@ -167,10 +148,10 @@ export async function fixture(t: TestContext, deployment = "simulator") {
     t.after(() => client.close());
     async function call(name: string, args: Record<string, unknown> = {}, error = false) {
       const result = CallToolResultSchema.parse(await client.callTool({ name, arguments: args }));
-      const data = result.structuredContent;
+      const data = result.structuredContent ?? result._meta;
       assert(data);
       assert.equal(result.isError, error, name + " " + JSON.stringify(data));
-      return { data, content: result.content };
+      return { data, content: result.content, result };
     }
     return { client, call };
   }
@@ -181,8 +162,7 @@ export async function fixture(t: TestContext, deployment = "simulator") {
   });
   return {
     waiting: waiting.promise, finish: finish.resolve,
-    env, paused: paused.promise, resume: (succeed = true) => resume.resolve(succeed),
-    connect, config, submitted: submitted.promise, release: () => held?.end(JSON.stringify(run.id)),
+    env, connect, config,
     requests, jobs, run: () => run,
   };
 }

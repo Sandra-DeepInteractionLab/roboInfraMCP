@@ -49,60 +49,17 @@ test("combined feedback exposes only named physical evidence, even while disable
   assert(!JSON.stringify(second.content).includes("999999"));
 });
 
-test("successful and failed background reads leave the observed revision intact", async t => {
+test("telemetry remains available during a native job and cannot inject revisions", async t => {
   const f = await setup(t);
-  const { call, config } = f;
-  assert.deepEqual((await call("observe_robot")).data.blockers, []);
-  config.staleCamera = true;
-  await call("read_telemetry", {}, true);
-  config.staleCamera = false;
-  const job = { purpose: "test", steps: [{ gripper_opening: 0.5 }] };
-  config.wait = "hold";
-  config.instancesUntilPause = 1;
-  const submitted = call("run_job", job);
-  await f.paused;
-  try {
-    const { data } = await call("read_telemetry");
-    assert.equal(data.observation_id, undefined);
-    assert.equal((data.status as { ready: boolean }).ready, true);
-  } finally { f.resume(); }
-  await f.waiting;
-  const { status } = (await call("read_telemetry")).data;
-  assert.equal((status as { pending_run_id: string }).pending_run_id, f.run().id);
-  await call("run_job", job, true);
-  assert.equal(f.jobs.length, 1);
+  f.config.wait = "hold";
+  const pending = f.call("run_job", { purpose: "test", steps: [{ gripper_opening: 0.5 }] });
+  await Promise.race([f.waiting, pending.then(() => assert.fail("returned before completion"))]);
+  const { data } = await f.call("read_telemetry");
+  assert.equal(data.source, "telemetry");
+  assert.equal((data.status as { pending_run_id: string | null }).pending_run_id, null);
   f.finish({ state: "completed" });
-  assert.equal((await submitted).data.status, "completed");
-});
-
-test("telemetry cannot silently advance a previously observed revision", async t => {
-  const f = await setup(t);
-  const { call, config } = f;
-  const job = { purpose: "test", steps: [{ gripper_opening: 0.5 }] };
-  await call("observe_robot");
-  assert.equal((await call("run_job", job)).data.resolved, true);
-  // The fixture holds revision and last command fixed. Reuse remains valid
-  // until the controller changes, even across separate resolved jobs.
-  assert.equal((await call("run_job", job)).data.resolved, true);
-  config.arm.revision++;
-  await call("read_telemetry");
-  assert.equal((await call("run_job", job, true)).data.error, "stale_observation");
-  assert.equal(f.jobs.length, 2);
-  await call("observe_robot");
-  await call("run_job", job);
-  assert.deepEqual(f.jobs[2].expected_revisions, { arm: 8 });
-});
-
-test("stop completes during a paused telemetry read and invalidates the in-flight sample", async t => {
-  const f = await setup(t);
-  f.config.instancesUntilPause = 1;
-  const pending = f.call("read_telemetry", {}, true);
-  await f.paused;
-  try {
-    assert.equal((await f.call("stop")).data.status, "requested");
-  } finally { f.resume(); }
-  assert.equal((await pending).data.error, "telemetry_interrupted");
-  assert.equal(f.jobs.length, 0);
+  assert.equal((await pending).data.halt, false);
+  assert.deepEqual(f.jobs[0].expected_revisions ?? {}, {});
 });
 
 test("unavailable, ambiguous or stale evidence returns no frames or raw failure details", async t => {
