@@ -1,3 +1,66 @@
+# Skills implementation scope
+
+## Goal and source
+
+- **Branch and base** — `skills` from `observation` at `8169fac`.
+- **Outcome** — Help Qwen select the right `run_job` fields for arm motion, jaw control and combinations of the two.
+- **Original agreement** — 17 December 2026 design discussion. Keep the first iteration to two skills, retain perception in RobHarness and discuss delivery separately. The [proposed architecture](proposed-skill-architecture.md) defines component responsibilities and how the skills compose.
+- **Status** — Draft for discussion. The checks below are proposed. Implementation and method selection are pending. Earlier evidence remains in the [v0.1 record](#v01-implementation-scope).
+
+## MCP native job interface
+
+**N1 · Approved 17 December 2026.** The user requested removal of `observation_id` in MCP only. Audit all other deviations separately. The harness and skill delivery remain deferred. Earlier authorization checks below describe the baseline.
+
+## Acceptance
+
+### Agreed direction and proposed acceptance criteria
+
+| ID | Capability | Source | Observable check and expected result |
+| --- | --- | --- | --- |
+| N1 | Native job arguments | User decision above | Match the pinned SDK input schema, remove returned IDs and token lifecycle, submit with purpose and steps, preserve RUA revision checking and test interruption, telemetry, and stale revision behavior. |
+| S-A | `move-arm` | Arm motion request | Qwen produces a valid arm-only request that preserves all unrequested settings. |
+| S-G | `control-gripper` | Gripper control request | Qwen requests the intended opening without moving the arm. Invalid targets are rejected. |
+| S-C | Composition | Simultaneous use discussion | Both skills work together. Execution respects the requested timing and each outcome is verified separately. |
+| S-E | Evidence boundaries | Project observation requirement and [server checks](architecture.md#target-and-motion-checks) | Stale or missing evidence cannot justify a dependent action or success claim. Hidden simulator state alone cannot change the decision. |
+| S-O | Model-directed observation and inspection | 17 December ownership decision | Both skills cover `observe_robot` and `inspect_run`. In chat, each call originates from Qwen. RobHarness adds no automatic calls to either tool. Background telemetry preserves the observed revision. |
+
+**Agreed exclusions** — Perception remains in RobHarness. Delivery method and implementation are deferred to the next discussion.
+
+## Approved scope changes
+
+N1 replaces the v0.1 single-use observation ID and its 30-second expiry. S-O previously required checking observation IDs. Check observation revisions instead. Limit this change to MCP, leaving harness interoperability pending.
+
+17 December 2026 · S-O added at the user’s request. The original scope left call ownership unspecified. Qwen will direct observation and run inspection for both skills so the harness does not duplicate those calls.
+
+## Engineering decisions
+
+Each skill will have its own `SKILL.md`. Both use the existing robot tools. RUA retains motion planning.
+
+## Technical constraints
+
+For S-A and S-C, tool pose comes from measured joint angles and calibrated forward kinematics. For S-G and S-C, opening comes from calibrated jaw feedback. Check source, frame, units and timing before use. Require fresh evidence after motion. Controller receipts, simulated contacts and exact scene geometry cannot substitute for measurements. [Telemetry limits](architecture.md#read-only-telemetry) apply to S-E.
+
+## Known limitations and unresolved gaps
+
+S-O requires a separate RobHarness change. The current chat profile hides both tools and manages authorization and monitoring internally. Measure whether model latency causes observation expiry or delays run reconciliation. Before live evaluation, specify the measurement tolerances and test conditions. The [earlier startup check](#simulator-startup-revision) left the raise, opening and combined motion untested. Physical performance remains unverified.
+
+## Verification
+
+| ID | Planned check and evidence type | Revision and evidence | Result |
+| --- | --- | --- | --- |
+| N1 | Compare SDK and MCP schemas and exercise stdio calls, revision forwarding and failure cases. | Pending | Pending |
+| S-A | Check request validity and compare requested and measured arm motion in MuJoCo. | Pending | Pending |
+| S-G | Check valid and invalid requests and compare requested and measured opening in MuJoCo. | Pending | Pending |
+| S-C | Check coordinated and sequential execution against run traces and independent measurements. | Pending | Pending |
+| S-E | Replay stale and missing evidence. Hold agent inputs fixed while varying evaluator-only state. Inspect calls and verdicts. | Pending | Pending |
+| S-O | Trace model and MCP calls for each skill and a combined job. Check observation revisions and run IDs across telemetry ticks. Exercise expired authorization and an unresolved run. Neither may lead to an unauthorized or duplicate submission. | Pending | Pending |
+
+Compare the same prompts and starting scenes with and without guidance. Record invalid requests, model calls, time to first motion, time to verified completion and false success claims. Keep unsuccessful runs and report hardware results separately.
+
+Independent QA — Pending.
+
+---
+
 # v0.1 Implementation scope
 
 ## Simulator startup revision
