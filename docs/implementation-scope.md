@@ -17,12 +17,17 @@
 
 **N4 · Approved 17 December 2026.** Remove `cancel_run`, document the requirement for operator-initiated stop while the model waits and simplify `robot_status` and `inspect_run`. Keep changes in MCP.
 
+**N5 · Approved 17 December 2026.** The user approved startup discovery in MCP on top of `e714a3f`. Connect to the selected local RUA deployment once at startup, use `listArms()` and `describeRobot()` before publishing tools, and reuse the SDK session. Accept the existing single arm setting or an explicit ordered list (`RUA_ARMS`). Select a sole arm automatically even when disabled. Require explicit selection on multi-arm servers. Report no arms, invalid selection and unreachable servers at startup. Restart to rediscover.
+
+Use SDK defaults for one selected arm and native named job scope for several, with the first selected arm as primary. Discover cameras when unspecified and retain explicit selection. Derive controller and profile where available. Preserve existing target-aware helper configuration and evidence checks where RUA cannot supply equivalent information. Status and telemetry stay primary-arm reads. Review inspection for selected arms without adding policies. No new tools, enabling, fallback, custom motion logic, hidden simulation inputs, harness or hardware changes.
+
 ## Acceptance
 
 ### Agreed direction and proposed acceptance criteria
 
 | ID | Capability | Source | Observable check and expected result |
 | --- | --- | --- | --- |
+| N5 | Startup discovery | User approval above | Nine tools through stdio. Check disabled and sole-arm discovery, explicit single and named multi-arm schemas and calls, unavailable server, missing or ambiguous arms, camera selection, unchanged native errors and independent stop. Verify single and dual MuJoCo and existing helper regressions. |
 | N4 | Basic helpers and operator stop | User decision above | Discover nine tools. Removed calls never reach RUA. Status makes one arm read and reports arm, mode, revision and fault. Inspection returns the requested arm’s native run without an inferred verdict. Document the independent stop path and test stop while waiting. |
 | N3 | Native behavior | User decision above | Match SDK names, descriptions, schemas, formatted content, images, errors, history, wait and stop behavior through stdio. No adapter preflight, revision injection, journal gate, transport override or result rewriting for these tools. |
 | N2 | Wait for execution | User decision above | A running job keeps the tool pending. Return the run ID and actual outcome on completion or interruption. A failed wait preserves uncertainty and allows inspection without replay. Stop and cancellation remain responsive. |
@@ -63,6 +68,7 @@ S-O requires a separate RobHarness change. RobHarness at `3553b79` expects the o
 
 | ID | Planned check and evidence type | Revision and evidence | Result |
 | --- | --- | --- | --- |
+| N5 | Startup, SDK parity, helper regressions and both MuJoCo fixtures | Pending | Pending |
 | N4 | Tool discovery, removed call, direct status and inspection, concurrent operator stop in simulation. | `b7323d2` · See N4 evidence below | Passed for MCP |
 | N3 | SDK comparison, scripted stdio including failure and interruption, and simulator checks. | `2916d7b` · SDK parity tests and MuJoCo evidence below | Passed for MCP |
 | N2 | Test delayed completion, interrupted and uncertain runs, settlement and recovery through stdio. | `4bdabce` · Typecheck, 47 offline tests, 10.5-second long poll and direct MuJoCo check below | Passed for MCP |
