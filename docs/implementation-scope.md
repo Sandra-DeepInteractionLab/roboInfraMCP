@@ -5,7 +5,7 @@
 - **Branch and base** — `skills` from `observation` at `8169fac`.
 - **Outcome** — Help Qwen select the right `run_job` fields for arm motion, jaw control and combinations of the two.
 - **Original agreement** — 17 December 2026 design discussion. Keep the first iteration to two skills, retain perception in RobHarness and discuss delivery separately. The [proposed architecture](proposed-skill-architecture.md) defines component responsibilities and how the skills compose.
-- **Status** — N3 implements the four native RUA calls and supersedes parts of N1 and N2. The [six additional tools](rua-native-audit.md#six-additional-mcp-tools-for-review) remain available for review. The two skills and their delivery method remain proposals. Earlier evidence remains in the [v0.1 record](#v01-implementation-scope).
+- **Status** — N3 implements the four native RUA calls and supersedes parts of N1 and N2. N4 reduces the [additional tools](rua-native-audit.md#five-mcp-helpers) to five. The two skills and their delivery method remain proposals. Earlier evidence remains in the [v0.1 record](#v01-implementation-scope).
 
 ## MCP native job interface
 
@@ -15,12 +15,15 @@
 
 **N3 · Approved 17 December 2026.** The user requests zero customization of `observe_robot`, `preview_pose`, `run_job` and `stop` in MCP. Use a shared RUA SDK tool session with the configured local endpoint, arm and cameras. MCP only translates discovery, calls and returned model content. Keep the other six helpers separate.
 
+**N4 · Approved 17 December 2026.** Remove `cancel_run`, document the requirement for operator-initiated stop while the model waits and simplify `robot_status` and `inspect_run`. Keep changes in MCP.
+
 ## Acceptance
 
 ### Agreed direction and proposed acceptance criteria
 
 | ID | Capability | Source | Observable check and expected result |
 | --- | --- | --- | --- |
+| N4 | Basic helpers and operator stop | User decision above | Discover nine tools. Removed calls never reach RUA. Status makes one arm read and reports arm, mode, revision and fault. Inspection returns the requested arm’s native run without an inferred verdict. Document the independent stop path and test stop while waiting. |
 | N3 | Native behavior | User decision above | Match SDK names, descriptions, schemas, formatted content, images, errors, history, wait and stop behavior through stdio. No adapter preflight, revision injection, journal gate, transport override or result rewriting for these tools. |
 | N2 | Wait for execution | User decision above | A running job keeps the tool pending. Return the run ID and actual outcome on completion or interruption. A failed wait preserves uncertainty and allows inspection without replay. Stop and cancellation remain responsive. |
 | N1 | Native job arguments | User decision above | Match the pinned SDK input schema, remove observation IDs and their lifecycle, submit with purpose and steps, preserve RUA revision checking and test interruption, telemetry, and stale revision behavior. |
@@ -33,6 +36,8 @@
 **Agreed exclusions** — Perception remains in RobHarness. Delivery method and implementation are deferred to the next discussion.
 
 ## Approved scope changes
+
+N4 replaces the earlier run-specific cancellation tool with native arm stop. The operator control is a documented integration requirement. Building a user interface is outside this MCP change.
 
 N3 supersedes N1’s locally managed revision binding and N2’s custom result and recovery fields. Use RUA’s model contract, including its native execution wait. Keep physical-equivalent sensor inputs. The earlier tests below describe the revisions where they ran.
 
@@ -58,6 +63,7 @@ S-O requires a separate RobHarness change. RobHarness at `3553b79` expects the o
 
 | ID | Planned check and evidence type | Revision and evidence | Result |
 | --- | --- | --- | --- |
+| N4 | Tool discovery, removed call, direct status and inspection, concurrent operator stop in simulation. | Pending | Pending |
 | N3 | SDK comparison, scripted stdio including failure and interruption, and simulator checks. | `2916d7b` · SDK parity tests and MuJoCo evidence below | Passed for MCP |
 | N2 | Test delayed completion, interrupted and uncertain runs, settlement and recovery through stdio. | `4bdabce` · Typecheck, 47 offline tests, 10.5-second long poll and direct MuJoCo check below | Passed for MCP |
 | N1 | Compare SDK and MCP schemas and exercise stdio calls, revision forwarding and failure cases. | `81f0b7e` · [Server tests](../test/server.test.ts), [telemetry tests](../test/telemetry.test.ts) and simulation below | Passed for MCP |
