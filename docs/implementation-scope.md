@@ -11,12 +11,15 @@
 
 **N1 · Approved 17 December 2026.** The user requested removal of `observation_id` in MCP only. See the [RUA divergence audit](rua-native-audit.md) for the other deviations. The harness and skill delivery remain deferred. Earlier authorization checks below describe the baseline.
 
+**N2 · Approved 17 December 2026.** The user requested that `run_job` wait for RUA execution. Reuse the SDK wait. Retain inspection for recovery and preserve the existing revision and interruption paths.
+
 ## Acceptance
 
 ### Agreed direction and proposed acceptance criteria
 
 | ID | Capability | Source | Observable check and expected result |
 | --- | --- | --- | --- |
+| N2 | Wait for execution | User decision above | A running job keeps the tool pending. Return the run ID and actual outcome on completion or interruption. A failed wait preserves uncertainty and allows inspection without replay. Stop and cancellation remain responsive. |
 | N1 | Native job arguments | User decision above | Match the pinned SDK input schema, remove observation IDs and their lifecycle, submit with purpose and steps, preserve RUA revision checking and test interruption, telemetry, and stale revision behavior. |
 | S-A | `move-arm` | Arm motion request | Qwen produces a valid arm-only request that preserves all unrequested settings. |
 | S-G | `control-gripper` | Gripper control request | Qwen requests the intended opening without moving the arm. Invalid targets are rejected. |
@@ -27,6 +30,8 @@
 **Agreed exclusions** — Perception remains in RobHarness. Delivery method and implementation are deferred to the next discussion.
 
 ## Approved scope changes
+
+N2 supersedes the acceptance-only response. For S-O, routine jobs now return their outcome directly. Explicit inspection remains available for recovery. Controller completion alone cannot establish the physical result.
 
 N1 replaces the v0.1 single-use observation ID and its 30-second expiry. S-O previously required checking observation IDs. Check observation revisions instead. Limit this change to MCP, leaving harness interoperability pending.
 
@@ -48,6 +53,7 @@ S-O requires a separate RobHarness change. RobHarness at `3553b79` expects the o
 
 | ID | Planned check and evidence type | Revision and evidence | Result |
 | --- | --- | --- | --- |
+| N2 | Test delayed completion, interrupted and uncertain runs, settlement and recovery through stdio. | Pending | Pending |
 | N1 | Compare SDK and MCP schemas and exercise stdio calls, revision forwarding and failure cases. | `81f0b7e` · [Server tests](../test/server.test.ts), [telemetry tests](../test/telemetry.test.ts) and simulation below | Passed for MCP |
 | S-A | Check request validity and compare requested and measured arm motion in MuJoCo. | Pending | Pending |
 | S-G | Check valid and invalid requests and compare requested and measured opening in MuJoCo. | Pending | Pending |
